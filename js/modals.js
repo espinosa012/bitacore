@@ -33,7 +33,6 @@
     const closeMongoModalBtn = document.getElementById('closeMongoModalBtn');
     const cancelMongoBtn = document.getElementById('cancelMongoBtn');
     const mongoConnectForm = document.getElementById('mongoConnectForm');
-    const btnDisconnectMongo = document.getElementById('btnDisconnectMongo');
     const closeMongoErrorBtn = document.getElementById('closeMongoErrorBtn');
 
     if (closeMongoModalBtn) closeMongoModalBtn.addEventListener('click', closeMongoModal);
@@ -45,75 +44,12 @@
       });
     }
 
-    if (btnDisconnectMongo) {
-      btnDisconnectMongo.addEventListener('click', async () => {
-        const ok = await UI.confirm('Disconnect from MongoDB proxy? Tasks will be hidden.', {
-          title: 'Disconnect MongoDB',
-          okText: 'Disconnect',
-          danger: true
-        });
-        if (ok) {
-          if (window.VG.MongoSync) await window.VG.MongoSync.disconnect();
-          window.VG.App.replaceBoard([], []);
-          window.VG.App.updateMongoBadge();
-          window.VG.Board.renderBoard();
-          closeMongoModal();
-          window.VG.App.showToast('Disconnected from MongoDB', 'info');
-        }
-      });
-    }
-
-    const toggleApiKeyVisibility = document.getElementById('toggleApiKeyVisibility');
-    if (toggleApiKeyVisibility) {
-      toggleApiKeyVisibility.addEventListener('click', () => {
-        const input = document.getElementById('proxyApiKeyInput');
-        if (!input) return;
-        if (input.type === 'password') {
-          input.type = 'text';
-          toggleApiKeyVisibility.classList.remove('key');
-          toggleApiKeyVisibility.classList.add('eye');
-        } else {
-          input.type = 'password';
-          toggleApiKeyVisibility.classList.remove('eye');
-          toggleApiKeyVisibility.classList.add('key');
-        }
-      });
-    }
-
     async function handleMongoConnectSubmit() {
-      const proxyUrlInput = document.getElementById('proxyUrlInput');
-      const apiKeyInput = document.getElementById('proxyApiKeyInput');
-      const dbInput = document.getElementById('proxyDbInput');
-      const mongoUriInput = document.getElementById('proxyMongoUriInput');
-
-      const proxyUrl = (proxyUrlInput ? proxyUrlInput.value : '').trim();
-      const apiKey = (apiKeyInput ? apiKeyInput.value : '').trim();
-      const database = (dbInput ? dbInput.value : '').trim() || 'vg-task-manager';
-      const mongoUri = (mongoUriInput ? mongoUriInput.value : '').trim();
-
       const errBox = document.getElementById('mongoConnectError');
       const errText = document.getElementById('mongoConnectErrorText');
       const succBox = document.getElementById('mongoConnectSuccess');
       const succText = document.getElementById('mongoConnectSuccessText');
       const submitBtn = document.getElementById('btnSubmitMongo');
-
-      if (!proxyUrl) {
-        if (errBox && errText) {
-          errBox.style.display = 'block';
-          errText.textContent = 'Please enter the Proxy API URL.';
-        }
-        if (proxyUrlInput) proxyUrlInput.focus();
-        return;
-      }
-
-      if (!apiKey) {
-        if (errBox && errText) {
-          errBox.style.display = 'block';
-          errText.textContent = 'Please enter the Proxy API Key.';
-        }
-        if (apiKeyInput) apiKeyInput.focus();
-        return;
-      }
 
       if (errBox) errBox.style.display = 'none';
       if (succBox) succBox.style.display = 'none';
@@ -123,14 +59,10 @@
       }
 
       try {
-        const res = await window.VG.MongoSync.connect({ proxyUrl, apiKey, database, mongoUri });
-        if (submitBtn) {
-          submitBtn.classList.remove('loading');
-          submitBtn.disabled = false;
-        }
+        const res = await window.VG.MongoSync.connect();
         if (succBox && succText) {
           succBox.style.display = 'block';
-          succText.textContent = `Connected! Accessing database "${res.database}" via vg-mongo-proxy.`;
+          succText.textContent = `Connected to database "${res.database}".`;
         }
         setTimeout(async () => {
           closeMongoModal();
@@ -139,13 +71,14 @@
           }
         }, 450);
       } catch (err) {
-        if (submitBtn) {
-          submitBtn.classList.remove('loading');
-          submitBtn.disabled = false;
-        }
         if (errBox && errText) {
           errBox.style.display = 'block';
           errText.textContent = err.message || 'Connection failed';
+        }
+      } finally {
+        if (submitBtn) {
+          submitBtn.classList.remove('loading');
+          submitBtn.disabled = false;
         }
       }
     }
@@ -166,24 +99,6 @@
         handleMongoConnectSubmit();
       });
     }
-
-    const proxyInputs = [
-      document.getElementById('proxyUrlInput'),
-      document.getElementById('proxyApiKeyInput'),
-      document.getElementById('proxyDbInput'),
-      document.getElementById('proxyMongoUriInput')
-    ];
-    proxyInputs.forEach(inp => {
-      if (inp) {
-        inp.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            e.stopPropagation();
-            handleMongoConnectSubmit();
-          }
-        });
-      }
-    });
 
     // Auth modal elements
     const modalAuthOverlay = document.getElementById('modalAuthOverlay');
@@ -708,27 +623,17 @@
 
   function openMongoModal() {
     const modal = document.getElementById('modalMongoOverlay');
-    const proxyUrlInput = document.getElementById('proxyUrlInput');
-    const apiKeyInput = document.getElementById('proxyApiKeyInput');
-    const dbInput = document.getElementById('proxyDbInput');
-    const mongoUriInput = document.getElementById('proxyMongoUriInput');
     const errBox = document.getElementById('mongoConnectError');
     const succBox = document.getElementById('mongoConnectSuccess');
-    const disconnectBtn = document.getElementById('btnDisconnectMongo');
+    const statusText = document.getElementById('mongoStatusText');
 
     if (errBox) errBox.style.display = 'none';
     if (succBox) succBox.style.display = 'none';
 
-    if (window.VG.MongoSync) {
-      const cfg = window.VG.MongoSync.getStoredConfig();
-      if (proxyUrlInput) proxyUrlInput.value = cfg.proxyUrl || window.VG.MongoSync.DEFAULT_PROXY_URL || '';
-      if (apiKeyInput) apiKeyInput.value = cfg.apiKey || '';
-      if (dbInput) dbInput.value = cfg.database || window.VG.MongoSync.DEFAULT_DB || 'vg-task-manager';
-      if (mongoUriInput) mongoUriInput.value = cfg.mongoUri || '';
-    }
-
-    if (disconnectBtn && window.VG.MongoSync) {
-      disconnectBtn.style.display = window.VG.MongoSync.isConnected() ? 'inline-block' : 'none';
+    if (statusText && window.VG.MongoSync) {
+      statusText.textContent = window.VG.MongoSync.isConnected()
+        ? `The server is connected to database "${window.VG.MongoSync.getCurrentDb()}".`
+        : 'The server is not connected to MongoDB yet.';
     }
 
     if (modal) UI.showModal(modal);

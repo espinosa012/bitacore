@@ -70,10 +70,9 @@ function verifyRequest(req, res, pathname) {
     '/api/auth/bootstrap',
     '/api/auth/bootstrap-status',
     '/api/status',
-    '/api/mongo/connect',
-    '/api/mongo/disconnect'
+    '/api/mongo/status'
   ];
-  const isPublic = publicPaths.some(p => pathname === p || (pathname.startsWith('/api/mongo/')));
+  const isPublic = publicPaths.includes(pathname);
 
   if (isPublic) {
     // Set empty user object for public endpoints

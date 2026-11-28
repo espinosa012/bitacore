@@ -1,19 +1,22 @@
 #!/usr/bin/env node
 
 /**
- * bitacore: HTTP Server & MongoDB Atlas Sync Backend
+ * bitacore: HTTP Server & MongoDB Backend
  * Serves the web UI and provides API endpoints for:
- *   - Connecting to MongoDB Atlas (vg-task-manager database, tasks and attachments collections)
- *   - Querying, creating, updating, and deleting tasks
- *   - Storing, streaming, and deleting attachment files in MongoDB
+ *   - Querying, creating, updating, and deleting tasks (vg-task-manager database)
+ *   - Storing, streaming, and deleting attachment files in MongoDB GridFS
  *   - User authentication and authorization via JWT
+ *   - Per-user notifications
+ *
+ * The MongoDB connection is configured on the server only (VG_MONGO_URI or the
+ * first CLI argument); the browser never sees or chooses a connection string.
  *
  * Usage:
  *   node server.js [mongo-uri]
  *
  * Environment:
  *   VG_PORT             first port to try (default 8766)
- *   VG_MONGO_URI        MongoDB Atlas connection string (optional default)
+ *   VG_MONGO_URI        MongoDB connection string (required unless passed as CLI argument)
  *   VG_ALLOWED_ORIGINS  extra comma-separated origins allowed for CORS
  *   VG_NO_OPEN=1        do not open the browser automatically
  *   API_JWT_SECRET      override the JWT signing secret (default: built-in static key)
@@ -24,7 +27,7 @@ const fs = require('fs');
 const path = require('path');
 const net = require('net');
 const { exec } = require('child_process');
-const { MongoClient } = require('mongodb');
+const { MongoClient, GridFSBucket, ObjectId } = require('mongodb');
 const crypto = require('crypto');
 const { createToken, verifyToken, verifyRequest, isAdminUser } = require('./auth');
 
@@ -74,9 +77,21 @@ function hashPassword(password) {
   return `${salt}:${hash}`;
 }
 
+// Accounts created by the old browser client store PBKDF2-SHA256 hashes as
+// `pbkdf2:<saltHex>:<hashHex>` (100k iterations, 32-byte key)
+function verifyPbkdf2Password(password, stored) {
+  const parts = stored.split(':');
+  if (parts.length !== 3 || !parts[1] || !parts[2]) return false;
+  const keyBuf = Buffer.from(parts[2], 'hex');
+  const hashBuf = crypto.pbkdf2Sync(password, Buffer.from(parts[1], 'hex'), 100000, keyBuf.length || 32, 'sha256');
+  if (keyBuf.length === 0 || keyBuf.length !== hashBuf.length) return false;
+  return crypto.timingSafeEqual(hashBuf, keyBuf);
+}
+
 function verifyPassword(password, stored) {
   try {
     if (!stored || typeof stored !== 'string' || !stored.includes(':')) return false;
+    if (stored.startsWith('pbkdf2:')) return verifyPbkdf2Password(String(password), stored);
     const [salt, key] = stored.split(':');
     const hash = crypto.scryptSync(password, salt, 64).toString('hex');
     const keyBuf = Buffer.from(key, 'hex');
@@ -488,106 +503,161 @@ function isSafeSegment(name) {
     !name.includes('/') && !name.includes('\\') && !name.includes('\0');
 }
 
-/** Parse multipart/form-data body from raw Buffer using manual parsing */
+/**
+ * Parses a multipart/form-data body.
+ * @param {Buffer} bodyBuffer
+ * @param {string} contentType - Request Content-Type header (carries the boundary).
+ * @returns {{ fields: Object<string,string>, files: { name: string, filename: string|null, data: Buffer, contentType: string|null }[] }}
+ */
 function parseMultipartBody(bodyBuffer, contentType) {
-  const boundaryMatch = contentType.match(/boundary=([^;\s]+)/);
-  if (!boundaryMatch) {
+  const boundaryMatch = String(contentType || '').match(/boundary=(?:"([^"]+)"|([^;\s]+))/);
+  if (!boundaryMatch || !Buffer.isBuffer(bodyBuffer)) {
     return { fields: {}, files: [] }; // Not multipart - no files
   }
-  const boundary = '--' + boundaryMatch[1];
-  const parts = bodyBuffer.split(Buffer.from('\r\n' + boundary));
+  const delimiter = Buffer.from('--' + (boundaryMatch[1] || boundaryMatch[2]));
   const fields = {};
   const files = [];
 
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if (!part || part === '\r\n' || part === '--\r\n' || part === '\r\n' + boundary || part === '--\r\n') continue;
+  let start = bodyBuffer.indexOf(delimiter);
+  while (start !== -1) {
+    let partStart = start + delimiter.length;
+    // "--" right after a delimiter marks the end of the body
+    if (bodyBuffer.slice(partStart, partStart + 2).toString() === '--') break;
+    if (bodyBuffer.slice(partStart, partStart + 2).toString() === '\r\n') partStart += 2;
+    const next = bodyBuffer.indexOf(delimiter, partStart);
+    if (next === -1) break;
+    // Part content ends with the CRLF that precedes the next delimiter
+    const partEnd = bodyBuffer.slice(next - 2, next).toString() === '\r\n' ? next - 2 : next;
+    const part = bodyBuffer.slice(partStart, partEnd);
+    start = next;
+
     const headerEnd = part.indexOf('\r\n\r\n');
     if (headerEnd === -1) continue;
     const headerStr = part.slice(0, headerEnd).toString('utf8');
     const data = part.slice(headerEnd + 4);
 
-    const nameMatch = headerStr.match(/name="([^"]+)"/);
+    const nameMatch = headerStr.match(/name="([^"]*)"/);
     if (!nameMatch) continue;
-    const name = nameMatch[1];
-    const filenameMatch = headerStr.match(/filename="([^\"]*)\"/);
-    if (filenameMatch) {
-      files.push({ name, filename: filenameMatch[1] || null, data });
-    } else {
-      fields[name] = data.toString('utf8');
-    }
-  }
-  return { fields, files };
-}
-
-/** Parse multipart/form-data body from raw Buffer using manual parsing */
-function parseMultipartBody(bodyBuffer, contentType) {
-  const boundaryMatch = contentType.match(/boundary=([^;\s]+)/);
-  if (!boundaryMatch) {
-    return { fields: {}, files: [] }; // Not multipart - no files
-  }
-  const boundary = '--' + boundaryMatch[1];
-  const parts = bodyBuffer.split(Buffer.from('\r\n' + boundary));
-  const fields = {};
-  const files = [];
-
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if (!part || part === '\r\n' || part === '--\r\n' || part === '\r\n' + boundary || part === '--\r\n') continue;
-    const headerEnd = part.indexOf('\r\n\r\n');
-    if (headerEnd === -1) continue;
-    const headerStr = part.slice(0, headerEnd).toString('utf8');
-    const data = part.slice(headerEnd + 4);
-
-    const nameMatch = headerStr.match(/name="([^"]+)"/);
-    if (!nameMatch) continue;
-    const name = nameMatch[1];
     const filenameMatch = headerStr.match(/filename="([^"]*)"/);
     if (filenameMatch) {
-      files.push({ name, filename: filenameMatch[1] || null, data });
+      const typeMatch = headerStr.match(/Content-Type:\s*([^\r\n;]+)/i);
+      files.push({
+        name: nameMatch[1],
+        filename: filenameMatch[1] || null,
+        data,
+        contentType: typeMatch ? typeMatch[1].trim() : null
+      });
     } else {
-      fields[name] = data.toString('utf8');
+      fields[nameMatch[1]] = data.toString('utf8');
     }
   }
   return { fields, files };
 }
 
-/** Parse multipart/form-data body from a raw Buffer */
-function parseMultipart(bodyBuffer, contentType) {
-  const boundaryMatch = contentType.match(/boundary=([^;\s]+)/);
-  if (!boundaryMatch) throw new Error('Missing multipart boundary');
-  const boundary = '--' + boundaryMatch[1];
+/**
+ * Whether a user may read or delete a GridFS file.
+ * New uploads record their project in `metadata.project`; older files are
+ * only reachable through the tasks that reference them.
+ * @param {{ isAdmin: boolean, userProjects: string[], fileProject?: string|null, referencedProjects?: string[] }} ctx
+ * @returns {boolean}
+ */
+function fileAccessAllowed({ isAdmin, userProjects, fileProject = null, referencedProjects = [] }) {
+  if (isAdmin) return true;
+  const mine = new Set(Array.isArray(userProjects) ? userProjects : []);
+  if (fileProject) return mine.has(fileProject);
+  return referencedProjects.some(p => mine.has(p));
+}
 
-  const parts = bodyBuffer.split(Buffer.from('\r\n' + boundary));
-  const fields = {};
-  const files = [];
+/** GridFS ids are ObjectIds; accept their hex form and fall back to the raw value */
+function parseFileId(raw) {
+  const id = String(raw || '');
+  return /^[0-9a-f]{24}$/i.test(id) ? new ObjectId(id) : id;
+}
 
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if (!part.length || part.toString().includes('--\r\n')) continue;
+const NOTIFICATION_MAX_BATCH = 200;
 
-    const headerEnd = part.indexOf('\r\n\r\n');
-    if (headerEnd === -1) continue;
-    const headerStr = part.slice(0, headerEnd).toString('utf8');
-    const body = part.slice(headerEnd + 4).replace(/\r\n$/, '');
-
-    const dispositionMatch = headerStr.match(/Content-Disposition:\s*form-data;\s*name="([^"]+)"/);
-    if (!dispositionMatch) continue;
-    const fieldName = dispositionMatch[1];
-
-    const filenameMatch = headerStr.match(/filename="([^"]+)"/);
-    if (filenameMatch) {
-      files.push({
-        fieldName: fieldName,
-        filename: filenameMatch[1],
-        data: body
-      });
-    } else {
-      fields[fieldName] = body.toString('utf8');
-    }
+/**
+ * Validates notification documents sent by a client. The sender is always the
+ * authenticated user, and non-admins can only notify about their own projects.
+ * @param {any} list - Raw `notifications` array from the request body.
+ * @param {{ username: string, isAdmin?: boolean, projects?: string[] }} user
+ * @param {Date} [now]
+ * @returns {{ ok: true, docs: object[] } | { ok: false, error: string }}
+ */
+function sanitizeNotifications(list, user, now = new Date()) {
+  if (!Array.isArray(list) || list.length === 0) {
+    return { ok: false, error: 'Body must contain a non-empty "notifications" array.' };
   }
+  if (list.length > NOTIFICATION_MAX_BATCH) {
+    return { ok: false, error: `At most ${NOTIFICATION_MAX_BATCH} notifications per request.` };
+  }
+  const allowed = new Set(Array.isArray(user.projects) ? user.projects : []);
+  const docs = [];
+  for (const n of list) {
+    const recipient = n && typeof n.recipient === 'string' ? n.recipient.trim() : '';
+    const type = n && typeof n.type === 'string' ? n.type.trim() : '';
+    const project = n && typeof n.project === 'string' ? n.project.trim() : '';
+    if (!recipient || !type || !project) {
+      return { ok: false, error: 'Each notification needs "recipient", "type" and "project".' };
+    }
+    if (!user.isAdmin && !allowed.has(project)) {
+      return { ok: false, error: `Access denied to project "${project}".` };
+    }
+    docs.push({
+      _id: (typeof n._id === 'string' && /^[\w:.-]{1,100}$/.test(n._id)) ? n._id : `ntf-${crypto.randomUUID()}`,
+      recipient,
+      recipientLower: recipient.toLowerCase(),
+      type,
+      project,
+      projectName: typeof n.projectName === 'string' ? n.projectName : project,
+      taskId: n.taskId != null ? String(n.taskId) : null,
+      taskName: typeof n.taskName === 'string' ? n.taskName : null,
+      actor: user.username,
+      data: n.data && typeof n.data === 'object' && !Array.isArray(n.data) ? n.data : {},
+      createdAt: now.toISOString(),
+      read: false
+    });
+  }
+  return { ok: true, docs };
+}
 
-  return { fields, files };
+/** Projects the authenticated user belongs to, read fresh from the users collection */
+async function loadUserProjects(req) {
+  let projects = req.user && Array.isArray(req.user.projects) ? req.user.projects : [];
+  if (mongoDb && req.user && req.user.username) {
+    const userDoc = await mongoDb.collection('users').findOne(
+      { usernameLower: req.user.username.toLowerCase() },
+      { projection: { projects: 1 } }
+    ).catch(() => null);
+    if (userDoc) projects = Array.isArray(userDoc.projects) ? userDoc.projects : ['project-ludum'];
+  }
+  req.user.projects = projects;
+  return projects;
+}
+
+/** Finds a GridFS file by id (or by filename for legacy attachments without one) and checks access */
+async function findAccessibleFile(req, { fileId, filename }) {
+  const filesCol = mongoDb.collection('fs.files');
+  const fileDoc = fileId
+    ? await filesCol.findOne({ _id: parseFileId(fileId) })
+    : await filesCol.find({ filename }).sort({ uploadDate: -1 }).limit(1).next();
+  if (!fileDoc) return { ok: false, status: 404, error: 'File not found' };
+
+  const isAdmin = Boolean(req.user && req.user.isAdmin);
+  const userProjects = isAdmin ? [] : await loadUserProjects(req);
+  const fileProject = fileDoc.metadata && fileDoc.metadata.project ? String(fileDoc.metadata.project) : null;
+  let referencedProjects = [];
+  if (!isAdmin && !fileProject) {
+    const refs = await mongoDb.collection('tasks').find(
+      { $or: [{ 'attachments.fileId': String(fileDoc._id) }, { 'attachments.filename': fileDoc.filename }] },
+      { projection: { project: 1 } }
+    ).toArray();
+    referencedProjects = refs.map(t => t.project).filter(Boolean);
+  }
+  if (!fileAccessAllowed({ isAdmin, userProjects, fileProject, referencedProjects })) {
+    return { ok: false, status: 403, error: 'Access denied to this file' };
+  }
+  return { ok: true, fileDoc };
 }
 
 async function resolveProjectContext(req) {
@@ -686,42 +756,11 @@ async function handleApi(req, res, pathname, cors) {
       connected: isConnected,
       database: isConnected ? DB_NAME : null,
       taskCount: count,
-      userCount,
-      maskedUri: maskUri(activeUri)
+      userCount
     }, cors);
   }
 
-  // 2. Connect to MongoDB: POST /api/mongo/connect
-  if (pathname === '/api/mongo/connect' && req.method === 'POST') {
-    const body = await readBody(req);
-    let parsed;
-    try {
-      parsed = JSON.parse(body.toString('utf8'));
-    } catch (err) {
-      return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + err.message }, cors);
-    }
-    if (!parsed || !parsed.uri) {
-      return sendJson(res, 400, { ok: false, error: 'Connection string "uri" is required' }, cors);
-    }
-    try {
-      const stats = await connectMongo(parsed.uri);
-      return sendJson(res, 200, {
-        ok: true,
-        database: DB_NAME,
-        taskCount: stats.taskCount,
-        userCount: stats.userCount,
-        maskedUri: maskUri(activeUri)
-      }, cors);
-    } catch (err) {
-      return sendJson(res, 400, { ok: false, error: 'Could not connect to MongoDB: ' + err.message }, cors);
-    }
-  }
-
-  // 2.1 Disconnect from MongoDB: POST /api/mongo/disconnect
-  if (pathname === '/api/mongo/disconnect' && req.method === 'POST') {
-    await disconnectMongo();
-    return sendJson(res, 200, { ok: true, connected: false }, cors);
-  }
+  // The connection is fixed server-side (VG_MONGO_URI); browsers cannot change it
 
   // 2.2 Bootstrap Status: GET /api/auth/bootstrap-status
   if (pathname === '/api/auth/bootstrap-status' && req.method === 'GET') {
@@ -1140,7 +1179,8 @@ async function handleApi(req, res, pathname, cors) {
         };
       });
 
-      if (!normalized.some(p => p.id === 'project-ludum')) {
+      const seesDefault = isAdmin || (req.user && Array.isArray(req.user.projects) && req.user.projects.includes(DEFAULT_PROJECT.id));
+      if (seesDefault && !normalized.some(p => p.id === 'project-ludum')) {
         normalized.unshift({
           id: DEFAULT_PROJECT.id,
           name: DEFAULT_PROJECT.name,
@@ -1204,10 +1244,10 @@ async function handleApi(req, res, pathname, cors) {
           filter.favorite = fav === 'true' || fav === '1';
         }
 
-        let query = mongoDb.collection('tasks').find(filter || {}).sort({});
+        let query = mongoDb.collection('tasks').find(filter || {}).sort({ board_order: 1, updated_at: -1 });
 
         // Pagination
-        const limit = parseInt(queryParams.get('limit') || '1000', 10);
+        const limit = parseInt(queryParams.get('limit') || '5000', 10);
         const offset = parseInt(queryParams.get('offset') || '0', 10);
         if (!isNaN(limit) && limit > 0) query = query.limit(limit);
         if (!isNaN(offset) && offset > 0) query = query.skip(offset);
@@ -1250,7 +1290,7 @@ async function handleApi(req, res, pathname, cors) {
           pagination: {
             total: normalized.length,
             returned: finalTasks.length,
-            limit: parseInt(queryParams.get('limit') || '1000', 10),
+            limit: parseInt(queryParams.get('limit') || '5000', 10),
             offset: parseInt(queryParams.get('offset') || '0', 10)
           }
         }, cors);
@@ -1356,12 +1396,15 @@ async function handleApi(req, res, pathname, cors) {
               }
             };
           });
-          await taskCol.bulkWrite(ops);
+          await taskCol.bulkWrite(ops, { ordered: false });
         }
 
-        // Remove deleted tasks from collection
+        // Remove deleted tasks from collection. An empty list never wipes the
+        // project: single deletions go through DELETE /api/tasks/<id>
         const currentIds = tasksList.map(t => t.id || t._id);
-        await taskCol.deleteMany({ project: projectId, _id: { $nin: currentIds } });
+        if (currentIds.length > 0) {
+          await taskCol.deleteMany({ project: projectId, _id: { $nin: currentIds } });
+        }
 
         return sendJson(res, 200, { ok: true, count: tasksList.length, projectId }, cors);
       } catch (err) {
@@ -1758,6 +1801,149 @@ async function handleApi(req, res, pathname, cors) {
     }
   }
 
+  // 7.1 GridFS files: POST /api/files, GET|DELETE /api/files/<id>, GET|DELETE /api/files?filename=
+  const fileMatch = pathname.match(/^\/api\/files(?:\/([^/]+))?$/);
+  if (fileMatch) {
+    if (!mongoDb) {
+      return sendJson(res, 403, { ok: false, error: 'Not connected to MongoDB' }, cors);
+    }
+    const bucket = new GridFSBucket(mongoDb);
+    const urlObj = new URL(req.url, 'http://localhost');
+    const fileId = fileMatch[1] ? decodeURIComponent(fileMatch[1]) : null;
+
+    if (req.method === 'POST' && !fileId) {
+      const projCtx = await resolveProjectContext(req);
+      if (!projCtx.ok) {
+        return sendJson(res, projCtx.status, { ok: false, error: projCtx.error }, cors);
+      }
+      const body = await readBody(req);
+      const { files } = parseMultipartBody(body, req.headers['content-type'] || '');
+      if (files.length !== 1 || !files[0].filename) {
+        return sendJson(res, 400, { ok: false, error: 'Send exactly one file in the "file" field' }, cors);
+      }
+      const file = files[0];
+      if (!isSafeSegment(file.filename)) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid filename' }, cors);
+      }
+      const contentType = file.contentType || MIME_TYPES[path.extname(file.filename).toLowerCase()] || 'application/octet-stream';
+      const upload = bucket.openUploadStream(file.filename, {
+        metadata: {
+          contentType,
+          originalFilename: file.filename,
+          project: projCtx.projectId,
+          uploadedBy: req.user && req.user.username
+        }
+      });
+      await new Promise((resolve, reject) => {
+        upload.once('finish', resolve);
+        upload.once('error', reject);
+        upload.end(file.data);
+      });
+      return sendJson(res, 201, {
+        ok: true,
+        fileId: String(upload.id),
+        filename: file.filename,
+        contentType,
+        length: file.data.length
+      }, cors);
+    }
+
+    if (req.method === 'GET' || req.method === 'DELETE') {
+      const filename = urlObj.searchParams.get('filename');
+      if (!fileId && !filename) {
+        return sendJson(res, 400, { ok: false, error: 'File id or "filename" is required' }, cors);
+      }
+      const access = await findAccessibleFile(req, { fileId, filename });
+      if (!access.ok) {
+        return sendJson(res, access.status, { ok: false, error: access.error }, cors);
+      }
+      const { fileDoc } = access;
+
+      if (req.method === 'DELETE') {
+        await bucket.delete(fileDoc._id);
+        return sendJson(res, 200, { ok: true }, cors);
+      }
+
+      const meta = fileDoc.metadata || {};
+      const contentType = meta.contentType || fileDoc.contentType ||
+        MIME_TYPES[path.extname(fileDoc.filename || '').toLowerCase()] || 'application/octet-stream';
+      const headers = {
+        'Content-Type': contentType,
+        'Content-Length': fileDoc.length,
+        'Cache-Control': 'private, no-cache',
+        'X-Content-Type-Options': 'nosniff',
+        ...cors
+      };
+      if (urlObj.searchParams.get('download') === 'true') {
+        headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(fileDoc.filename || 'file')}`;
+      }
+      res.writeHead(200, headers);
+      const stream = bucket.openDownloadStream(fileDoc._id);
+      stream.on('error', () => res.destroy());
+      return stream.pipe(res);
+    }
+  }
+
+  // 7.2 Notifications for the authenticated user: /api/notifications
+  const notifMatch = pathname.match(/^\/api\/notifications(?:\/([^/]+))?(?:\/(read))?$/);
+  if (notifMatch) {
+    if (!mongoDb) {
+      return sendJson(res, 403, { ok: false, error: 'Not connected to MongoDB' }, cors);
+    }
+    const col = mongoDb.collection('notifications');
+    const me = String(req.user.username || '').toLowerCase();
+    const [, segment, readSuffix] = notifMatch;
+
+    // GET /api/notifications?limit=50
+    if (req.method === 'GET' && !segment) {
+      const urlObj = new URL(req.url, 'http://localhost');
+      const limit = Math.min(Math.max(parseInt(urlObj.searchParams.get('limit') || '50', 10) || 50, 1), 200);
+      const [notifications, unreadCount] = await Promise.all([
+        col.find({ recipientLower: me }).sort({ createdAt: -1 }).limit(limit).toArray(),
+        col.countDocuments({ recipientLower: me, read: false })
+      ]);
+      return sendJson(res, 200, { ok: true, notifications, unreadCount }, cors);
+    }
+
+    // POST /api/notifications { notifications: [...] }
+    if (req.method === 'POST' && !segment) {
+      const body = await readBody(req);
+      let parsed;
+      try { parsed = JSON.parse(body.toString('utf8')); } catch (e) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + e.message }, cors);
+      }
+      const projects = req.user.isAdmin ? [] : await loadUserProjects(req);
+      const result = sanitizeNotifications(parsed && parsed.notifications, { ...req.user, projects });
+      if (!result.ok) {
+        return sendJson(res, 400, { ok: false, error: result.error }, cors);
+      }
+      await col.insertMany(result.docs, { ordered: false });
+      return sendJson(res, 201, { ok: true, count: result.docs.length }, cors);
+    }
+
+    // POST /api/notifications/read-all
+    if (req.method === 'POST' && segment === 'read-all' && !readSuffix) {
+      const r = await col.updateMany(
+        { recipientLower: me, read: false },
+        { $set: { read: true, readAt: new Date().toISOString() } }
+      );
+      return sendJson(res, 200, { ok: true, updated: r.modifiedCount }, cors);
+    }
+
+    // POST /api/notifications/<id>/read
+    if (req.method === 'POST' && segment && readSuffix) {
+      const id = decodeURIComponent(segment);
+      const r = await col.updateOne(
+        { _id: id, recipientLower: me },
+        { $set: { read: true, readAt: new Date().toISOString() } }
+      );
+      if (r.matchedCount === 0) {
+        return sendJson(res, 404, { ok: false, error: 'Notification not found' }, cors);
+      }
+      return sendJson(res, 200, { ok: true }, cors);
+    }
+  }
+
   // 8. Tags endpoints: GET / POST /api/tags
   if (pathname === '/api/tags') {
     const projCtx = await resolveProjectContext(req);
@@ -2099,19 +2285,29 @@ function createServer() {
   });
 }
 
+const RECONNECT_DELAY_MS = 15000;
+
+/** Connects once; on failure keeps retrying in the background so a late MongoDB start recovers */
+async function connectWithRetry(uri) {
+  try {
+    await connectMongo(uri);
+  } catch (err) {
+    console.warn(`MongoDB connection failed: ${err.message}. Retrying in ${RECONNECT_DELAY_MS / 1000}s...`);
+    setTimeout(() => { connectWithRetry(uri); }, RECONNECT_DELAY_MS).unref();
+  }
+}
+
 async function main() {
   try {
     const port = await findAvailablePort(FIRST_PORT, MAX_ATTEMPTS);
     const server = createServer();
 
-    // If an initial MongoDB URI was provided in environment or CLI, connect now
+    // The connection string only comes from the server configuration
     if (DEFAULT_URI) {
       console.log(`Connecting to MongoDB using configured URI...`);
-      try {
-        await connectMongo(DEFAULT_URI);
-      } catch (err) {
-        console.warn(`Initial MongoDB connection failed: ${err.message}. You can connect from the web interface.`);
-      }
+      await connectWithRetry(DEFAULT_URI);
+    } else {
+      console.warn('No MongoDB URI configured. Set VG_MONGO_URI (or pass it as the first argument).');
     }
 
     server.listen(port, '127.0.0.1', () => {
@@ -2119,9 +2315,9 @@ async function main() {
       console.log(`\nbitacore running: ${url} (Press Ctrl+C to stop)`);
       console.log(`MongoDB target: database "${DB_NAME}", collection "tasks"`);
       if (mongoDb) {
-        console.log(`Status: Connected to MongoDB Atlas (${maskUri(activeUri)})\n`);
+        console.log(`Status: Connected to MongoDB (${maskUri(activeUri)})\n`);
       } else {
-        console.log(`Status: Waiting for MongoDB connection string from web UI\n`);
+        console.log(`Status: MongoDB not connected yet\n`);
       }
       if (!process.env.VG_NO_OPEN) openBrowser(url);
     });
@@ -2148,6 +2344,9 @@ if (require.main === module) {
     connectMongo,
     disconnectMongo,
     hashPassword,
-    verifyPassword
+    verifyPassword,
+    fileAccessAllowed,
+    sanitizeNotifications,
+    parseMultipartBody
   };
 }
