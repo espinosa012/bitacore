@@ -229,15 +229,15 @@
       <div class="ui icon header">
         <i class="server icon" style="font-size: 3.5rem; color: #00b5ad; margin-bottom: 0.5rem;"></i>
         <div class="content" style="font-size: 1.4rem; font-weight: 700; margin-top: 0.5rem;">
-          MongoDB Proxy Connection Required
+          Database Unavailable
           <div class="sub header" style="color: #9ab; max-width: 520px; margin: 0.75rem auto 1.5rem; line-height: 1.5;">
-            Connect to your <code>vg-mongo-proxy</code> API to synchronize tasks, comments, and GridFS attachments with MongoDB Atlas from anywhere (including GitHub Pages).
+            The bitacore server is not connected to MongoDB right now. Tasks, comments and attachments will load as soon as the connection is back.
           </div>
         </div>
       </div>
       <button class="ui teal large labeled icon button" id="btnConnectEmptyState">
-        <i class="plug icon"></i>
-        Connect to MongoDB Proxy
+        <i class="sync icon"></i>
+        Check Connection
       </button>
     </div>
 
@@ -1158,92 +1158,19 @@
     </div>
   </div>
 
-  <!-- MODAL: MongoDB Connection (vg-mongo-proxy) -->
+  <!-- MODAL: MongoDB connection status (the server owns the connection) -->
   <div class="ui small inverted modal" id="modalMongoOverlay">
     <i class="close icon" id="closeMongoModalBtn"></i>
     <div class="header">
       <i class="server icon" style="color: #00b5ad;"></i>
-      <span>Connect to MongoDB (vg-mongo-proxy)</span>
+      <span>Database Connection</span>
     </div>
     <div class="content">
       <form id="mongoConnectForm" class="ui inverted form">
+        <p id="mongoStatusText" style="margin-bottom: 0.8rem; color: #e2e8f0; line-height: 1.5;"></p>
         <p style="margin-bottom: 1.2rem; color: #a0aec0; line-height: 1.5;">
-          Connect to your <strong style="color: #e2e8f0;">vg-mongo-proxy</strong> HTTP API.
-          Tasks and users are persisted in MongoDB Atlas, and attachments are streamed via GridFS without exposing database credentials in the browser.
+          The MongoDB connection is configured on the server (<code>VG_MONGO_URI</code>), so no credentials are entered or stored in the browser.
         </p>
-
-        <div class="required field">
-          <label for="proxyUrlInput">Proxy API URL</label>
-          <div class="ui inverted fluid icon input">
-            <input
-              type="text"
-              id="proxyUrlInput"
-              placeholder="https://vg-mongo-proxy.onrender.com"
-              autocomplete="off"
-              spellcheck="false"
-              required
-            />
-            <i class="server icon"></i>
-          </div>
-          <small style="display: block; margin-top: 5px; color: #718096;">
-            Public HTTPS URL of your deployed <code>vg-mongo-proxy</code> service.
-          </small>
-        </div>
-
-        <div class="required field" style="margin-top: 1rem;">
-          <label for="proxyApiKeyInput">Proxy API Key (<code>x-api-key</code>)</label>
-          <div class="ui inverted fluid icon input action">
-            <input
-              type="password"
-              id="proxyApiKeyInput"
-              placeholder="Enter your PROXY_API_KEY"
-              autocomplete="off"
-              spellcheck="false"
-              required
-            />
-            <i class="key icon" id="toggleApiKeyVisibility" style="cursor: pointer; pointer-events: auto;" title="Show/Hide API Key"></i>
-          </div>
-          <small style="display: block; margin-top: 5px; color: #718096;">
-            Secret authentication key configured in your proxy server environment.
-          </small>
-        </div>
-
-        <div class="two fields" style="margin-top: 1rem;">
-          <div class="field">
-            <label for="proxyDbInput">Database Name (Optional)</label>
-            <div class="ui inverted fluid icon input">
-              <input
-                type="text"
-                id="proxyDbInput"
-                placeholder="vg-task-manager"
-                value="vg-task-manager"
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <i class="database icon"></i>
-            </div>
-            <small style="display: block; margin-top: 5px; color: #718096;">
-              Optional. Default: <code>vg-task-manager</code>
-            </small>
-          </div>
-
-          <div class="field">
-            <label for="proxyMongoUriInput">Custom MongoDB URI (Optional)</label>
-            <div class="ui inverted fluid icon input">
-              <input
-                type="text"
-                id="proxyMongoUriInput"
-                placeholder="mongodb+srv://... (optional)"
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <i class="linkify icon"></i>
-            </div>
-            <small style="display: block; margin-top: 5px; color: #718096;">
-              Leave blank to use the proxy's default URI.
-            </small>
-          </div>
-        </div>
 
         <div class="ui negative message" id="mongoConnectError" style="display: none; margin-top: 1rem;">
           <i class="close icon" id="closeMongoErrorBtn"></i>
@@ -1257,20 +1184,12 @@
         </div>
       </form>
     </div>
-    <div class="actions" style="display: flex; justify-content: space-between; align-items: center;">
-      <div>
-        <button type="button" class="ui basic inverted red button" id="btnDisconnectMongo" style="display: none;">
-          <i class="unlink icon"></i>
-          Disconnect
-        </button>
-      </div>
-      <div>
-        <button type="button" class="ui basic inverted button" id="cancelMongoBtn">Cancel</button>
-        <button type="button" class="ui teal button" id="btnSubmitMongo">
-          <i class="plug icon"></i>
-          <span id="btnSubmitMongoText">Connect & Load Tasks</span>
-        </button>
-      </div>
+    <div class="actions">
+      <button type="button" class="ui basic inverted button" id="cancelMongoBtn">Close</button>
+      <button type="button" class="ui teal button" id="btnSubmitMongo">
+        <i class="sync icon"></i>
+        <span id="btnSubmitMongoText">Check Connection</span>
+      </button>
     </div>
   </div>
 
@@ -1663,16 +1582,16 @@
   <script src="js/validation.js?v=20261021.3"></script>
   <script src="js/markdown.js?v=20261017.3"></script>
   <script src="js/attachments.js?v=20261019.1"></script>
-  <script src="js/mongo-sync.js?v=20261020.1"></script>
-  <script src="js/auth.js?v=20261021.1"></script>
+  <script src="js/mongo-sync.js?v=20261128.1"></script>
+  <script src="js/auth.js?v=20261128.1"></script>
   <script src="js/mentions.js?v=20261021.3"></script>
-  <script src="js/notifications.js?v=20261021.3"></script>
+  <script src="js/notifications.js?v=20261128.1"></script>
   <script src="js/board.js?v=20261021.1"></script>
-  <script src="js/modals.js?v=20261021.3"></script>
+  <script src="js/modals.js?v=20261128.1"></script>
   <script src="js/task-page.js?v=20261021.3"></script>
   <script src="js/admin.js?v=20261021.1"></script>
   <script src="js/tag-explorer.js?v=20261019.1"></script>
   <script src="js/overview.js?v=20261021.2"></script>
-  <script src="js/app.js?v=20261021.3"></script>
+  <script src="js/app.js?v=20261128.1"></script>
 </body>
 </html>

@@ -176,8 +176,8 @@
         mongoStatusDot.className = 'status-dot synced';
       }
       const dbName = MongoSync.getCurrentDb() || 'vg-task-manager';
-      mongoStatusLabel.textContent = `Proxy: ${dbName}${isLoggedIn ? ` (${tasks.length})` : ''}`;
-      btnMongoStatus.title = `Connected to database "${dbName}" via vg-mongo-proxy. Click to manage connection or disconnect.`;
+      mongoStatusLabel.textContent = `DB: ${dbName}${isLoggedIn ? ` (${tasks.length})` : ''}`;
+      btnMongoStatus.title = `The server is connected to database "${dbName}". Click for connection details.`;
 
       if (mongoEmptyState) mongoEmptyState.style.display = 'none';
 
@@ -239,8 +239,8 @@
       if (mongoStatusDot) {
         mongoStatusDot.className = 'status-dot disconnected';
       }
-      mongoStatusLabel.textContent = 'Connect Proxy';
-      btnMongoStatus.title = 'Click to connect to vg-mongo-proxy';
+      mongoStatusLabel.textContent = 'DB offline';
+      btnMongoStatus.title = 'The server is not connected to MongoDB. Click to retry.';
 
       if (mongoEmptyState) mongoEmptyState.style.display = 'block';
       if (authEmptyState) authEmptyState.style.display = 'none';

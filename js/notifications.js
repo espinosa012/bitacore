@@ -2,7 +2,7 @@
  * bitacore: Notifications
  *
  * Per-user notifications stored in the shared `notifications` collection
- * through vg-mongo-proxy. Document shape:
+ * through the bitacore server (/api/notifications). Document shape:
  *   { _id, recipient, recipientLower, type, project, projectName, taskId,
  *     taskName, actor, data, createdAt, read, readAt }
  *
@@ -14,7 +14,6 @@
 (function() {
   window.VG = window.VG || {};
 
-  const COLLECTION = 'notifications';
   const LIST_LIMIT = 50;
   const POLL_INTERVAL_MS = 60 * 1000;
 
@@ -200,11 +199,7 @@
   async function send(docs) {
     if (!docs || docs.length === 0 || !isReady()) return;
     try {
-      if (docs.length === 1) {
-        await window.VG.MongoSync.action('insertOne', COLLECTION, { document: docs[0] });
-      } else {
-        await window.VG.MongoSync.action('insertMany', COLLECTION, { documents: docs });
-      }
+      await window.VG.MongoSync.sendNotifications(docs);
     } catch (err) {
       console.warn('[Notifications] Could not save notifications:', err.message);
     }
@@ -238,19 +233,10 @@
       return;
     }
     try {
-      const [listRes, countRes] = await Promise.all([
-        window.VG.MongoSync.action('find', COLLECTION, {
-          filter: { recipientLower: me },
-          sort: { createdAt: -1 },
-          limit: LIST_LIMIT
-        }),
-        window.VG.MongoSync.action('count', COLLECTION, {
-          filter: { recipientLower: me, read: false }
-        })
-      ]);
+      const res = await window.VG.MongoSync.fetchNotifications(LIST_LIMIT);
       if (currentUserKey() !== me) return; // user switched while loading
-      items = (listRes && Array.isArray(listRes.documents)) ? listRes.documents : [];
-      unreadCount = countRes && Number.isFinite(countRes.count) ? countRes.count : items.filter(n => !n.read).length;
+      items = res.notifications;
+      unreadCount = res.unreadCount;
     } catch (err) {
       console.warn('[Notifications] Could not load notifications:', err.message);
     }
@@ -264,10 +250,7 @@
     unreadCount = Math.max(0, unreadCount - 1);
     render();
     try {
-      await window.VG.MongoSync.action('updateOne', COLLECTION, {
-        filter: { _id: id, recipientLower: currentUserKey() },
-        update: { $set: { read: true, readAt: new Date().toISOString() } }
-      });
+      await window.VG.MongoSync.markNotificationRead(id);
     } catch (err) {
       console.warn('[Notifications] Could not mark notification as read:', err.message);
     }
@@ -280,10 +263,7 @@
     unreadCount = 0;
     render();
     try {
-      await window.VG.MongoSync.action('updateMany', COLLECTION, {
-        filter: { recipientLower: me, read: false },
-        update: { $set: { read: true, readAt: new Date().toISOString() } }
-      });
+      await window.VG.MongoSync.markAllNotificationsRead();
     } catch (err) {
       console.warn('[Notifications] Could not mark notifications as read:', err.message);
       refresh();

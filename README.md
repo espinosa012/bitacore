@@ -9,23 +9,22 @@ This project is a task manager web application that provides both a web UI and a
    npm install
    ```
 
-2. **Start the server:**
+2. **Start the server with your MongoDB connection string:**
    ```bash
-   node server.js
+   VG_MONGO_URI="mongodb://user:password@host:27017/vg-task-manager?authSource=vg-task-manager" node server.js
    ```
-
-3. **Connect to MongoDB:**
-   - Use the web UI to connect to your MongoDB Atlas instance
-   - Or start with: `node server.js mongodb://username:password@cluster-url/database`
+   or `node server.js mongodb://...`. The connection is configured on the server only:
+   the web UI never asks for (or stores) MongoDB credentials, and there is no separate
+   proxy service. If MongoDB is not reachable at startup the server keeps retrying.
 
 ## API Documentation
 
 The REST API is available at `http://localhost:<port>/api/` (replace `<port>` with the port number shown in the console output).
 
-All API endpoints (except `/api/auth/*` and `/api/status`) require a valid JWT token in the `Authorization: Bearer <token>` header.
+All API endpoints except `/api/auth/login`, `/api/auth/bootstrap`, `/api/auth/bootstrap-status` and `/api/status` require a valid JWT token in the `Authorization: Bearer <token>` header. The web UI uses this same API.
 
-You can obtain a token by registering or logging in via:
-- `POST /api/auth/register` - Register a new user
+You can obtain a token via:
+- `POST /api/auth/bootstrap` - Create the first administrator (only while there are no users)
 - `POST /api/auth/login` - Log in with username/password
 
 ## Key Features
@@ -42,9 +41,8 @@ You can obtain a token by registering or logging in via:
 - Task history tracking
 
 ### Attachment Management
-- Upload files to tasks via multipart/form-data
-- List, download, and delete attachments
-- In-memory storage within MongoDB
+- Files are stored in MongoDB GridFS through `/api/files`
+- Access is limited to members of the file's project (admins see everything)
 
 ### User & Tag Management
 - List all users (admin functionality)
@@ -59,7 +57,7 @@ You can obtain a token by registering or logging in via:
 ### Authentication
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/auth/register` | Register a new user |
+| POST | `/api/auth/register` | Create a user (admin only) |
 | POST | `/api/auth/login` | Log in with username/password |
 | POST | `/api/auth/logout` | Log out (client-side token invalidation) |
 
@@ -84,6 +82,22 @@ You can obtain a token by registering or logging in via:
 | POST | `/api/tasks/{id}/attachments` | Upload attachment file |
 | DELETE | `/api/tasks/{id}/attachments/{filename}` | Delete single attachment |
 | DELETE | `/api/tasks/{id}/attachments` | Delete all attachments for a task |
+
+### Files (GridFS)
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/files` | Upload one file (`multipart/form-data`, field `file`) to the project in `X-Project-Id` |
+| GET | `/api/files/{fileId}` | Download a file (`?download=true` for `Content-Disposition: attachment`) |
+| GET | `/api/files?filename=...` | Download a legacy file by name |
+| DELETE | `/api/files/{fileId}` | Delete a file |
+
+### Notifications
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/notifications?limit=50` | Current user's notifications and unread count |
+| POST | `/api/notifications` | Send `{ notifications: [...] }` (the sender is always the authenticated user) |
+| POST | `/api/notifications/{id}/read` | Mark one notification as read |
+| POST | `/api/notifications/read-all` | Mark all as read |
 
 ### Tags
 | Method | Endpoint | Description |
@@ -118,7 +132,7 @@ HTTP status codes:
 
 ## Database Schema
 
-The application uses MongoDB Atlas with:
+The application uses MongoDB with:
 
 - **Database**: `vg-task-manager`
 - **Collections**:
@@ -175,13 +189,13 @@ The application uses MongoDB Atlas with:
 - All API endpoints except `/api/auth/*` and `/api/status` require authentication
 - Tokens expire after 24 hours
 - Input validation is performed server-side
-- Passwords are hashed using scrypt (compatible with PBKDF2 from web UI)
+- Passwords are hashed server-side with scrypt; PBKDF2 hashes created by older versions of the web UI are still accepted at login
 - CORS restrictions apply by default; configure `VG_ALLOWED_ORIGINS` environment variable to allow cross-origin requests
 
 ## Environment Variables
 
 - `VG_PORT`: Port to run the server on (default: 8766)
-- `VG_MONGO_URI`: MongoDB Atlas connection string (optional; can be provided via web UI)
+- `VG_MONGO_URI`: MongoDB connection string (required unless passed as the first CLI argument)
 - `VG_ALLOWED_ORIGINS`: Comma-separated list of allowed origins for CORS
 - `VG_NO_OPEN`: Set to any value to disable automatic browser opening
 - `API_JWT_SECRET`: Override the JWT signing secret (default: `vg-task-manager-secret-key-change-me-in-production`)
@@ -191,7 +205,7 @@ The application uses MongoDB Atlas with:
 - The API is designed to mirror the web UI's capabilities exactly
 - No breaking changes to existing behavior
 - JWT authentication is stateless (tokens are validated server-side)
-- File uploads are stored in-memory within MongoDB task documents
+- Attachments are stored in MongoDB GridFS
 
 ## Testing
 

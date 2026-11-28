@@ -40,3 +40,10 @@ test('verifyRequest attaches the user for a valid token', () => {
   assert.equal(req.user.username, 'ana');
   assert.deepEqual(req.user.projects, ['p1']);
 });
+
+test('verifyRequest no longer treats /api/mongo/* as public', () => {
+  for (const path of ['/api/mongo/connect', '/api/mongo/disconnect', '/api/mongo/anything']) {
+    assert.equal(verifyRequest({ headers: {} }, {}, path).valid, false, path);
+  }
+  assert.equal(verifyRequest({ headers: {} }, {}, '/api/mongo/status').valid, true);
+});
