@@ -200,6 +200,39 @@ The application uses MongoDB with:
 - `VG_NO_OPEN`: Set to any value to disable automatic browser opening
 - `API_JWT_SECRET`: Override the JWT signing secret (default: `vg-task-manager-secret-key-change-me-in-production`)
 
+## Deployment
+
+Every push to `main` runs the tests and, if they pass, the `deploy` job in
+`.github/workflows/ci.yml` deploys that commit to the VPS:
+
+1. The job connects over SSH as the `deploy` user, whose key in `authorized_keys` is
+   restricted to one forced command: `sudo -n /usr/local/bin/bitacore-deploy <sha>`.
+2. `bitacore-deploy` (source: `deploy/bitacore-deploy.sh`) checks that the commit is on
+   `origin/main`, checks it out in `/opt/bitacore`, runs `npm ci` only if the lockfile
+   changed, restarts `bitacore.service` and waits for `/api/status` to report
+   `"connected":true`. If that fails it rolls back to the previous commit and the job fails.
+3. The job then checks the public `/api/status`.
+
+Deployments are serialized (`concurrency: deploy-production`) and recorded in the
+repository's **production** environment.
+
+GitHub configuration:
+
+| Name | Kind | Value |
+|---|---|---|
+| `DEPLOY_HOST` | secret | VPS host name or IP |
+| `DEPLOY_SSH_KEY` | secret | Private key of the `deploy` user (ed25519, used only for this) |
+| `DEPLOY_KNOWN_HOSTS` | secret | Output of `ssh-keyscan -t ed25519 <host>` |
+| `DEPLOY_URL` | variable | Public URL, e.g. `https://example.sslip.io` |
+
+The script on the VPS is installed by hand and is not updated by the deploy job (the
+checkout is writable by the app user, so it must not run anything from there as root).
+After changing `deploy/bitacore-deploy.sh`, reinstall it:
+
+```bash
+sudo install -o root -g root -m 0755 /opt/bitacore/deploy/bitacore-deploy.sh /usr/local/bin/bitacore-deploy
+```
+
 ## Development
 
 - The API is designed to mirror the web UI's capabilities exactly

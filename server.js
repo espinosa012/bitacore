@@ -47,7 +47,6 @@ let activeUri = null;
 
 // Origins allowed to call the API cross-origin
 const ALLOWED_ORIGINS = new Set([
-  'https://espinosa012.github.io',
   ...(process.env.VG_ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean)
 ]);
 
