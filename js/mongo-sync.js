@@ -22,6 +22,9 @@
   let currentProject = null;
   let taskCount = 0;
   let authToken = '';
+  // Ids of tasks the server already has: their comments are only changed
+  // through the comments endpoints, never by a board save
+  let serverTaskIds = new Set();
   const connectionListeners = [];
   const unauthorizedListeners = [];
 
@@ -218,6 +221,7 @@
     const res = await request('GET', '/api/tasks?limit=5000', { project: projectId });
     const tasks = Array.isArray(res.tasks) ? res.tasks.map(t => ({ ...t, id: String(t.id || t._id) })) : [];
     taskCount = tasks.length;
+    serverTaskIds = new Set(tasks.map(t => t.id));
     return { tags: Array.isArray(res.tags) ? res.tags : [], tasks };
   }
 
@@ -229,19 +233,75 @@
     const projectId = currentProject;
     if (!projectId) return false;
     const payload = doc || window.VG.App.buildDocument();
-    const tasksList = payload && Array.isArray(payload.tasks) ? payload.tasks.slice() : (Array.isArray(payload) ? payload.slice() : []);
+    const rawTasks = payload && Array.isArray(payload.tasks) ? payload.tasks : (Array.isArray(payload) ? payload : []);
+    const tasksList = rawTasks.map(t => stripServerComments(t, serverTaskIds));
     const tagsList = payload && Array.isArray(payload.tags) ? payload.tags.slice() : [];
 
     return enqueueWrite(async () => {
       try {
         await request('PUT', '/api/tasks', { project: projectId, body: { tags: tagsList, tasks: tasksList } });
         taskCount = tasksList.length;
+        serverTaskIds = new Set(tasksList.map(t => String(t.id)));
         notifyChange();
         return true;
       } catch (err) {
         console.warn('[MongoSync] Could not save tasks:', err);
         return false;
       }
+    });
+  }
+
+  /**
+   * A task as sent by a board save. Tasks the server already has go without
+   * `comments`, so a save never drops comments someone else posted meanwhile;
+   * new tasks (created here or imported) keep theirs.
+   */
+  function stripServerComments(task, knownIds) {
+    if (!task || !knownIds.has(String(task.id))) return task;
+    const copy = { ...task };
+    delete copy.comments;
+    return copy;
+  }
+
+  /* -------------------------------------------------------------
+   * COMMENTS (threads: a reply carries the parentId it answers)
+   * ------------------------------------------------------------- */
+
+  function commentsPath(taskId, commentId) {
+    const base = `/api/tasks/${encodeURIComponent(taskId)}/comments`;
+    return commentId ? `${base}/${encodeURIComponent(commentId)}` : base;
+  }
+
+  function requireConnection() {
+    if (!isConnected) throw new Error('The server is not connected to MongoDB.');
+    return requireProject();
+  }
+
+  /** Flat comment list of a task, as stored on the server */
+  async function fetchComments(taskId) {
+    const projectId = requireConnection();
+    const res = await request('GET', commentsPath(taskId), { project: projectId });
+    return Array.isArray(res.comments) ? res.comments : [];
+  }
+
+  /** Posts a comment, or a reply when `parentId` is given; resolves to the stored comment */
+  async function addComment(taskId, text, parentId = null) {
+    const projectId = requireConnection();
+    const body = parentId ? { text, parentId } : { text };
+    return enqueueWrite(async () => (await request('POST', commentsPath(taskId), { project: projectId, body })).comment);
+  }
+
+  async function editComment(taskId, commentId, text) {
+    const projectId = requireConnection();
+    return enqueueWrite(async () => (await request('PUT', commentsPath(taskId, commentId), { project: projectId, body: { text } })).comment);
+  }
+
+  /** Resolves to { mode: 'soft'|'hard', removedIds } */
+  async function deleteComment(taskId, commentId) {
+    const projectId = requireConnection();
+    return enqueueWrite(async () => {
+      const res = await request('DELETE', commentsPath(taskId, commentId), { project: projectId });
+      return { mode: res.mode, removedIds: Array.isArray(res.removedIds) ? res.removedIds : [] };
     });
   }
 
@@ -504,6 +564,11 @@
     loadTasks,
     saveTasks,
     deleteTask,
+    stripServerComments,
+    fetchComments,
+    addComment,
+    editComment,
+    deleteComment,
     uploadAttachment,
     downloadAttachment,
     deleteAttachment,

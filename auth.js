@@ -5,15 +5,24 @@
  * to protect API routes with a signed JWT.
  */
 
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 
 /**
- * Static secret used for signing tokens.
- * Override with API_JWT_SECRET environment variable in production.
+ * Secret used for signing tokens. Set API_JWT_SECRET in production: without it
+ * a random secret is generated per process, so tokens stop working on restart.
+ * A built-in fallback would let anyone who reads the source forge admin tokens.
  */
-const JWT_SECRET = process.env.API_JWT_SECRET || 'vg-task-manager-secret-key-change-me';
+const JWT_SECRET = resolveJwtSecret(process.env.API_JWT_SECRET);
 const JWT_EXPIRES_IN = '24h';
+const JWT_ALGORITHM = 'HS256';
 
+function resolveJwtSecret(configured, warn = (msg) => console.warn(msg)) {
+  const value = typeof configured === 'string' ? configured.trim() : '';
+  if (value) return value;
+  warn('[auth] API_JWT_SECRET is not set: using a random secret. Sessions will not survive a restart.');
+  return crypto.randomBytes(48).toString('hex');
+}
 /**
  * Create a signed JWT for a user.
  * @param {string} username - The authenticated user's username.
@@ -27,7 +36,7 @@ function createToken(username, projects = ['project-ludum'], isAdmin = false) {
     projects: Array.isArray(projects) ? projects : ['project-ludum'],
     isAdmin: Boolean(isAdmin)
   };
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN, algorithm: JWT_ALGORITHM });
 }
 
 /**
@@ -38,7 +47,7 @@ function createToken(username, projects = ['project-ludum'], isAdmin = false) {
 function verifyToken(token) {
   if (!token) return null;
   try {
-    return jwt.verify(token, JWT_SECRET);
+    return jwt.verify(token, JWT_SECRET, { algorithms: [JWT_ALGORITHM] });
   } catch (err) {
     return null;
   }
@@ -102,18 +111,10 @@ function verifyRequest(req, res, pathname) {
 }
 
 module.exports = {
-  JWT_SECRET,
   JWT_EXPIRES_IN,
+  resolveJwtSecret,
   createToken,
   verifyToken,
   verifyRequest,
-  isAdminUser,
-  publicPaths: [
-    '/api/auth/login',
-    '/api/auth/bootstrap',
-    '/api/auth/bootstrap-status',
-    '/api/status',
-    '/api/mongo/connect',
-    '/api/mongo/disconnect'
-  ]
+  isAdminUser
 };

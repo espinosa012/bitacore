@@ -27,17 +27,23 @@ You can obtain a token via:
 - `POST /api/auth/bootstrap` - Create the first administrator (only while there are no users)
 - `POST /api/auth/login` - Log in with username/password
 
+Project-scoped endpoints (tasks, tags, task types, attachments) act on the project named in the `X-Project-Id` header (or `?projectId=`); without it, the user's first project is used.
+
+Every JSON response carries `ok: true|false`; errors also carry an `error` message. Malformed JSON and invalid fields answer `400`.
+
 ## Key Features
 
 ### Authentication
-- JWT tokens with 24-hour expiration
-- Static secret key (configurable via `API_JWT_SECRET` environment variable)
-- User registration and login
+- JWT tokens (HS256) with 24-hour expiration
+- **Set `API_JWT_SECRET` in production.** Without it the server generates a random secret at startup, so every restart logs everyone out
+- Each request re-reads the user: deleted accounts lose access at once, and role or project changes apply without waiting for the token to expire
+- After 10 failed logins for a username, further attempts get `429` (with `Retry-After`) for 15 minutes
+- Passwords for new accounts need at least 8 characters
 
 ### Task Management
 - Create, read, update, delete tasks
-- Server-side filtering: search, status, priority, tag, assignee
-- Pagination with limit/offset
+- Server-side filtering: `search`, `status` (comma-separated list allowed), `priority`, `tag`, `assignee`, `type`, `parentId`, `favorite`
+- Pagination with `limit` (max 5000) / `offset`; `pagination.total` counts every matching task
 - Task history tracking
 
 ### Attachment Management
@@ -45,7 +51,7 @@ You can obtain a token via:
 - Access is limited to members of the file's project (admins see everything)
 
 ### User & Tag Management
-- List all users (admin functionality)
+- Admins see every user; other users only see people who share a project with them
 - List and create tags
 
 ### Status & Monitoring
@@ -64,7 +70,7 @@ You can obtain a token via:
 ### Users
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/users` | List all users (admin only) |
+| GET | `/api/users` | List users (admins: everyone; others: members of their projects) |
 
 ### Tasks
 | Method | Endpoint | Description |
@@ -72,8 +78,23 @@ You can obtain a token via:
 | GET | `/api/tasks` | List all tasks (paginated) |
 | POST | `/api/tasks` | Create a new task |
 | GET | `/api/tasks/{id}` | Get task by ID |
-| PUT | `/api/tasks/{id}` | Update task |
-| DELETE | `/api/tasks/{id}` | Delete task and its attachments |
+| PUT | `/api/tasks` | Sync the whole project: `{ tasks, tags }` (tasks missing from the list are deleted) |
+| PUT | `/api/tasks/{id}` | Update a task (creates it with `201` if missing) and return it |
+| DELETE | `/api/tasks/{id}` | Delete task, its subtasks and attachments (`404` if missing) |
+
+### Comments
+Comments live in the task; a reply carries the `parentId` of the comment it answers, so threads nest to any depth. The author and timestamp always come from the token, and mentions (`@username` of project members) are extracted by the server.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/tasks/{id}/comments` | List comments, flat (`?tree=true` nests replies under `replies`) |
+| GET | `/api/tasks/{id}/comments/{commentId}` | One comment with its whole reply thread |
+| POST | `/api/tasks/{id}/comments` | Add a comment: `{ "text": "...", "parentId": "<optional comment id>" }` |
+| POST | `/api/tasks/{id}/comments/{commentId}` | Reply to `commentId`: `{ "text": "..." }` |
+| PUT | `/api/tasks/{id}/comments/{commentId}` | Edit the text (author or admin); sets `editedAt` |
+| DELETE | `/api/tasks/{id}/comments/{commentId}` | Delete (author or admin). A comment with replies is kept as a `deleted: true` placeholder so the thread survives; it disappears once its last reply is deleted |
+
+New comments notify mentioned users (`mention`) and, for replies, the author of the parent comment (`comment_reply`). Replying to a missing or deleted comment answers `400`; a concurrent change to the same comment answers `409`.
 
 ### Attachments
 | Method | Endpoint | Description |

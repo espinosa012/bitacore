@@ -286,3 +286,64 @@ test('Auth.login stores the normalized user and an expired token logs out', asyn
   assert.equal(Auth.getCurrentUser(), null);
   assert.equal(MongoSync.getToken(), '');
 });
+
+test('saveTasks leaves the comments of tasks loaded from the server to the comments API', async () => {
+  const { MongoSync, calls } = setup({
+    ...connected,
+    'GET /api/tasks?limit=5000': { body: { tags: [], tasks: [{ id: 'p1-1', comments: [{ id: 'c1' }] }] } },
+    'PUT /api/tasks': { body: { ok: true } }
+  });
+  await MongoSync.checkStatus();
+  MongoSync.setCurrentProject('p1');
+  await MongoSync.loadTasks();
+  await MongoSync.saveTasks({ tags: [], tasks: [
+    { id: 'p1-1', name: 'old', comments: [{ id: 'stale' }] },
+    { id: 'p1-2', name: 'new', comments: [{ id: 'imported' }] }
+  ] });
+  const sent = JSON.parse(calls.find(c => c.method === 'PUT').body).tasks;
+  assert.equal('comments' in sent[0], false);
+  assert.deepEqual(sent[1].comments, [{ id: 'imported' }]);
+
+  // After the save the new task is known too
+  await MongoSync.saveTasks({ tags: [], tasks: [{ id: 'p1-2', comments: [{ id: 'later' }] }] });
+  const second = JSON.parse(calls.filter(c => c.method === 'PUT')[1].body).tasks;
+  assert.equal('comments' in second[0], false);
+});
+
+test('stripServerComments copies instead of mutating the board task', () => {
+  const { MongoSync } = setup();
+  const task = { id: 'a', comments: [1] };
+  const out = MongoSync.stripServerComments(task, new Set(['a']));
+  assert.equal('comments' in out, false);
+  assert.deepEqual(plain(task.comments), [1]);
+  assert.equal(MongoSync.stripServerComments(task, new Set()), task);
+});
+
+test('comment calls hit the comments endpoints with the project header', async () => {
+  const { MongoSync, calls } = setup({
+    ...connected,
+    'GET /api/tasks/a%20b/comments': { body: { ok: true, comments: [{ id: 'c1' }] } },
+    'POST /api/tasks/a%20b/comments': (call) => ({ status: 201, body: { ok: true, comment: { id: 'c2', ...JSON.parse(call.body) } } }),
+    'PUT /api/tasks/a%20b/comments/c%2F1': { body: { ok: true, comment: { id: 'c/1', text: 'new' } } },
+    'DELETE /api/tasks/a%20b/comments/c1': { body: { ok: true, mode: 'soft', removedIds: [] } }
+  });
+  await MongoSync.checkStatus();
+  MongoSync.setCurrentProject('p1');
+
+  assert.deepEqual(plain(await MongoSync.fetchComments('a b')), [{ id: 'c1' }]);
+  assert.deepEqual(plain(await MongoSync.addComment('a b', 'hi')), { id: 'c2', text: 'hi' });
+  assert.deepEqual(plain(await MongoSync.addComment('a b', 'yo', 'c1')), { id: 'c2', text: 'yo', parentId: 'c1' });
+  assert.equal((await MongoSync.editComment('a b', 'c/1', 'new')).text, 'new');
+  assert.deepEqual(plain(await MongoSync.deleteComment('a b', 'c1')), { mode: 'soft', removedIds: [] });
+  assert.ok(calls.filter(c => c.url.includes('/comments')).every(c => c.headers['X-Project-Id'] === 'p1'));
+});
+
+test('comment calls fail clearly when offline or rejected', async () => {
+  const offline = setup({});
+  await assert.rejects(() => offline.MongoSync.fetchComments('a'), /not connected/);
+
+  const { MongoSync } = setup({ ...connected, 'POST /api/tasks/a/comments': { status: 400, body: { ok: false, error: 'Cannot reply to a deleted comment.' } } });
+  await MongoSync.checkStatus();
+  MongoSync.setCurrentProject('p1');
+  await assert.rejects(() => MongoSync.addComment('a', 'x', 'gone'), (err) => err.status === 400 && /deleted comment/.test(err.message));
+});

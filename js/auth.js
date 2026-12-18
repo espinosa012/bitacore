@@ -44,8 +44,8 @@
     if (!/^[\w.-]+$/.test(cleanUser)) {
       throw new Error('Username can only contain letters, numbers, underscores, dots, and hyphens.');
     }
-    if (!password || password.length < 3) {
-      throw new Error('Password must be at least 3 characters long.');
+    if (!password || password.length < 8) {
+      throw new Error('Password must be at least 8 characters long.');
     }
   }
 

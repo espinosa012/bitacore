@@ -135,6 +135,7 @@
       events.push({ time: h.timestamp, user: h.user || '', kind: 'status', to: h.to_status });
     });
     (task.comments || []).forEach(c => {
+      if (!c || c.deleted) return;
       events.push({ time: c.timestamp, user: c.author || '', kind: 'comment', text: c.text });
     });
     (task.attachments || []).forEach(a => {

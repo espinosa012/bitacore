@@ -275,3 +275,16 @@
   margin-right: 6px;
 }
 
+
+/* Replies and deleted comments (threads created through the comments API) */
+.ui.comments .comment.comment-reply {
+  border-left: 2px solid rgba(34, 36, 38, 0.15);
+  padding-left: 0.75em;
+}
+.ui.comments .comment .comment-reply-to {
+  margin-left: 0.5em;
+  opacity: 0.75;
+}
+.ui.comments .comment .comment-deleted-text {
+  opacity: 0.6;
+}

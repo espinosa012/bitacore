@@ -228,6 +228,7 @@
     renderSubtasks(task);
     renderAttachments(task);
     renderComments(task);
+    window.VG.Comments.refresh(task);
     renderSidebar(task);
     updateDirtyState();
 
@@ -335,25 +336,20 @@
     window.VG.App.persistChanges(added === 1 ? `Attached ${files[0].name}` : `Attached ${added} files`);
   }
 
-  function postComment(e) {
+  async function postComment(e) {
     if (e && e.preventDefault) e.preventDefault();
     const task = getCurrentTask();
     const textInput = el('pageCommentText');
     const text = (commentEditor ? Markdown.getValue(commentEditor, textInput) : textInput.value).trim();
     if (!task || !text) return;
 
-    const currentUser = window.VG.Auth && window.VG.Auth.getCurrentUser();
-    const authorName = (currentUser && currentUser.username) ? currentUser.username : (el('pageCommentAuthor').value || 'User');
-
-    window.VG.Modals.addComment(task, authorName, text);
+    // The server stores the comment (author, time and mentions are its own)
+    if (!(await window.VG.Comments.post(task, text))) return;
     if (commentEditor) {
       Markdown.setValue(commentEditor, textInput, '');
     } else {
       textInput.value = '';
     }
-    renderComments(task);
-    renderSidebar(task);
-    window.VG.App.persistChanges('Comment added');
   }
 
   /* -------------------------------------------------------------
@@ -500,9 +496,9 @@
   }
 
   function renderComments(task) {
-    const count = (task.comments || []).length;
+    const count = window.VG.Comments.visibleCount(task.comments);
     el('pageCommentsTitle').textContent = count ? `Comments (${count})` : 'Comments';
-    window.VG.Modals.renderCommentList(el('pageCommentsList'), task);
+    window.VG.Comments.render(el('pageCommentsList'), task);
   }
 
   function renderSidebar(task) {
@@ -525,7 +521,7 @@
       stat('Updated', dateCell(task.updated_at)),
       stat('Reporter', task.reporter ? escapeHtml(task.reporter) : '—'),
       stat('Attachments', (task.attachments || []).length),
-      stat('Comments', (task.comments || []).length)
+      stat('Comments', window.VG.Comments.visibleCount(task.comments))
     ].join('');
   }
 
@@ -919,8 +915,13 @@
     });
 
     // Comments
-    el('pageCommentAuthor').value = window.VG.Modals.getSavedCommentAuthor() || 'OpenCode';
     el('pageCommentForm').addEventListener('submit', postComment);
+    window.VG.Comments.onChange(task => {
+      if (task.id !== currentTaskId) return;
+      const count = window.VG.Comments.visibleCount(task.comments);
+      el('pageCommentsTitle').textContent = count ? `Comments (${count})` : 'Comments';
+      renderSidebar(task);
+    });
 
     commentEditor = Markdown.createEditor(el('pageCommentText'), {
       compact: true,
