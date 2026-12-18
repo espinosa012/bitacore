@@ -353,6 +353,7 @@
           </h4>
           <div class="ui inverted form">
             <textarea id="pageTaskDesc" placeholder="Write the task details in Markdown..."></textarea>
+            <div class="description-lock-note" id="pageTaskDescLock" hidden><i class="lock icon"></i>The description can only be edited while the task is <strong>Planned</strong>.</div>
           </div>
 
           <!-- Linked Tasks Section -->
@@ -937,6 +938,7 @@
             <div class="field">
               <label for="editTaskDesc">Description</label>
               <textarea id="editTaskDesc" rows="3" placeholder="Task details and context..."></textarea>
+              <div class="description-lock-note" id="editTaskDescLock" hidden><i class="lock icon"></i>The description can only be edited while the task is <strong>Planned</strong>.</div>
             </div>
             <div class="field">
               <label for="editTaskOpenspecId">OpenSpec ID</label>
@@ -1569,12 +1571,12 @@
   <script src="vendor/fomantic-ui/semantic.min.js?v=20261017.3"></script>
   <script src="vendor/dompurify/purify.min.js?v=20261017.3"></script>
   <script src="vendor/easymde/easymde.min.js?v=20261017.3"></script>
-  <script src="js/constants.js?v=20261017.3"></script>
+  <script src="js/constants.js?v=20261218.2"></script>
   <script src="js/ui.js?v=20261017.3"></script>
   <script src="js/tags.js?v=20261017.3"></script>
   <script src="js/storage.js?v=20261017.3"></script>
   <script src="js/validation.js?v=20261021.3"></script>
-  <script src="js/markdown.js?v=20261017.3"></script>
+  <script src="js/markdown.js?v=20261218.2"></script>
   <script src="js/attachments.js?v=20261019.1"></script>
   <script src="js/mongo-sync.js?v=20261218.1"></script>
   <script src="js/auth.js?v=20261128.1"></script>
@@ -1582,8 +1584,8 @@
   <script src="js/notifications.js?v=20261218.1"></script>
   <script src="js/comments.js?v=20261218.1"></script>
   <script src="js/board.js?v=20261218.1"></script>
-  <script src="js/modals.js?v=20261218.1"></script>
-  <script src="js/task-page.js?v=20261218.1"></script>
+  <script src="js/modals.js?v=20261218.2"></script>
+  <script src="js/task-page.js?v=20261218.2"></script>
   <script src="js/admin.js?v=20261021.1"></script>
   <script src="js/tag-explorer.js?v=20261019.1"></script>
   <script src="js/overview.js?v=20261218.1"></script>

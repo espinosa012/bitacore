@@ -45,6 +45,7 @@ Every JSON response carries `ok: true|false`; errors also carry an `error` messa
 - Server-side filtering: `search`, `status` (comma-separated list allowed), `priority`, `tag`, `assignee`, `type`, `parentId`, `favorite`
 - Pagination with `limit` (max 5000) / `offset`; `pagination.total` counts every matching task
 - Task history tracking
+- The description can only be edited while the task is **Planned** (its saved status). A planned task may change its description and status in the same edit; after that the description is locked. `PUT /api/tasks/{id}` and `POST /api/tasks` answer `409` to a change of a locked description, and the board sync (`PUT /api/tasks`) keeps the stored one and lists those tasks in `descriptionLocked`
 
 ### Attachment Management
 - Files are stored in MongoDB GridFS through `/api/files`

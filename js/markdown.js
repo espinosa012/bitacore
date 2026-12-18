@@ -225,6 +225,33 @@
     }
   }
 
+  /**
+   * Locks or unlocks an editor. A locked editor shows its rendered preview
+   * without a toolbar and ignores input; unlocking restores the edit view if
+   * the lock was what switched it to the preview.
+   */
+  function setReadOnly(editor, textarea, readOnly) {
+    const locked = Boolean(readOnly);
+    if (textarea) textarea.readOnly = locked;
+    if (!editor) return;
+    const wrapper = editor.codemirror.getWrapperElement();
+    const container = wrapper && wrapper.parentNode;
+    if (locked && !editor.isPreviewActive()) {
+      window.EasyMDE.togglePreview(editor);
+      editor.__vgLockedPreview = true;
+    } else if (!locked && editor.__vgLockedPreview) {
+      if (editor.isPreviewActive()) window.EasyMDE.togglePreview(editor);
+      editor.__vgLockedPreview = false;
+    }
+    editor.codemirror.setOption('readOnly', locked ? 'nocursor' : false);
+    if (container && container.classList) container.classList.toggle('vg-editor-locked', locked);
+  }
+
+  function isReadOnly(editor, textarea) {
+    if (editor) return Boolean(editor.codemirror.getOption('readOnly'));
+    return Boolean(textarea && textarea.readOnly);
+  }
+
   function getValue(editor, textarea) {
     if (editor) return editor.value();
     return textarea ? textarea.value : '';
@@ -253,6 +280,8 @@
   window.VG.Markdown = {
     createEditor,
     setValue,
+    setReadOnly,
+    isReadOnly,
     getValue,
     sanitize,
     render,

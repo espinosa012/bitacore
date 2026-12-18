@@ -117,6 +117,11 @@
     return STATE_MAPPINGS[s] || 'planned';
   }
 
+  /** A task's description can only be edited while it is planned (pending to do) */
+  function isDescriptionEditable(status) {
+    return canonicalState(status) === 'planned';
+  }
+
   function canonicalPriority(val) {
     if (!val) return 'medium';
     const s = String(val).trim().toLowerCase();
@@ -410,6 +415,7 @@
     TASK_TYPES,
     updateTaskTypes,
     canonicalState,
+    isDescriptionEditable,
     canonicalPriority,
     canonicalTaskType,
     getAncestorIds,
