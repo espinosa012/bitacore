@@ -59,22 +59,19 @@
     { key: 'parentId', label: 'parent task', format: v => v || 'none' }
   ];
 
+  // Created by the server when a comment posted through the comments API
+  // mentions someone (the browser no longer detects mentions itself)
   registerType('mention', {
     icon: 'at',
     color: 'teal',
-    describe: n => `${actorHtml(n)} mentioned you in a comment`,
-    detect({ task, before, actor }) {
-      const seen = new Set(before ? before.commentIds : []);
-      const recipients = [];
-      (task.comments || []).forEach(c => {
-        if (seen.has(c.id) || !Array.isArray(c.mentions)) return;
-        c.mentions.forEach(username => {
-          if (sameUser(username, actor) || recipients.some(r => sameUser(r.recipient, username))) return;
-          recipients.push({ recipient: username, data: { commentId: c.id, excerpt: excerpt(c.text) } });
-        });
-      });
-      return recipients;
-    }
+    describe: n => `${actorHtml(n)} mentioned you in a comment`
+  });
+
+  // Created by the server when someone replies through POST /api/tasks/<id>/comments
+  registerType('comment_reply', {
+    icon: 'reply',
+    color: 'violet',
+    describe: n => `${actorHtml(n)} replied to your comment`
   });
 
   registerType('assigned', {
@@ -118,11 +115,6 @@
     }
   });
 
-  function excerpt(md) {
-    const text = window.VG.Markdown ? window.VG.Markdown.toPlainText(md) : String(md || '');
-    return text.length > 140 ? text.slice(0, 137) + '…' : text;
-  }
-
   /* -------------------------------------------------------------
    * CHANGE DETECTION
    * ------------------------------------------------------------- */
@@ -137,7 +129,6 @@
     });
     return {
       assignee: t.assignee || null,
-      commentIds: (t.comments || []).map(c => c.id),
       fields
     };
   }

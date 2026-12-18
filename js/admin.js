@@ -323,10 +323,10 @@
       }
       return;
     }
-    if (!pwd || pwd.length < 3) {
+    if (!pwd || pwd.length < 8) {
       if (errBox && errText) {
         errBox.style.display = 'block';
-        errText.textContent = 'Password must be at least 3 characters long.';
+        errText.textContent = 'Password must be at least 8 characters long.';
       }
       return;
     }
@@ -412,11 +412,11 @@
       isAdmin: isAdmin
     };
     if (newPwd) {
-      if (newPwd.length < 3) {
+      if (newPwd.length < 8) {
         if (submitBtn) submitBtn.classList.remove('loading');
         if (errBox && errText) {
           errBox.style.display = 'block';
-          errText.textContent = 'Password must be at least 3 characters long.';
+          errText.textContent = 'Password must be at least 8 characters long.';
         }
         return;
       }

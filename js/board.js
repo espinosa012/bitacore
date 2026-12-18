@@ -213,7 +213,7 @@
         if (criteria.creator && (t.reporter || '').toLowerCase() === userFilterKey) {
           matchesUser = true;
         }
-        if (criteria.commenter && (t.comments || []).some(c => (c.author || '').toLowerCase() === userFilterKey)) {
+        if (criteria.commenter && (t.comments || []).some(c => !c.deleted && (c.author || '').toLowerCase() === userFilterKey)) {
           matchesUser = true;
         }
         if (criteria.uploader && (t.attachments || []).some(a => (a.uploader || '').toLowerCase() === userFilterKey)) {
@@ -362,7 +362,7 @@
     card.setAttribute('aria-label', `${task.name} (${prioMeta.label} priority)${task.favorite ? ' - Favorite' : ''}`);
     card.setAttribute('data-task-id', task.id);
 
-    const commentsCount = task.comments ? task.comments.length : 0;
+    const commentsCount = (task.comments || []).filter(c => c && !c.deleted).length;
     const historyCount = task.history ? task.history.length : 0;
     const attachmentsCount = task.attachments ? task.attachments.length : 0;
     const linkedCount = Array.isArray(task.linkedTaskIds) ? task.linkedTaskIds.length : 0;

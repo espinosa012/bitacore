@@ -19,7 +19,7 @@
  *   VG_MONGO_URI        MongoDB connection string (required unless passed as CLI argument)
  *   VG_ALLOWED_ORIGINS  extra comma-separated origins allowed for CORS
  *   VG_NO_OPEN=1        do not open the browser automatically
- *   API_JWT_SECRET      override the JWT signing secret (default: built-in static key)
+ *   API_JWT_SECRET      JWT signing secret (required in production; random per process if unset)
  */
 
 const http = require('http');
@@ -620,6 +620,402 @@ function sanitizeNotifications(list, user, now = new Date()) {
   return { ok: true, docs };
 }
 
+const TASK_ID_MAX_LENGTH = 200;
+const TASKS_MAX_LIMIT = 5000;
+
+/** Task ids are strings used as Mongo `_id` and URL segments: reject operator objects and path separators */
+function isValidTaskId(id) {
+  return typeof id === 'string' && id.trim() === id && id.length > 0 &&
+    id.length <= TASK_ID_MAX_LENGTH && isSafeSegment(id);
+}
+
+/** Trimmed string value, or '' for anything that is not a string */
+function str(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Checks the shape of a task sent by a client before it reaches MongoDB.
+ * @param {any} task
+ * @param {{ requireId?: boolean }} [opts]
+ * @returns {string|null} An error message, or null when the task is acceptable.
+ */
+function validateTaskPayload(task, { requireId = false } = {}) {
+  if (!isPlainObject(task)) return 'Task must be a JSON object.';
+  const id = task.id !== undefined ? task.id : task._id;
+  if (id !== undefined || requireId) {
+    if (!isValidTaskId(id)) return 'Task "id" must be a non-empty string without slashes.';
+  }
+  if (task.parentId !== undefined && task.parentId !== null && task.parentId !== '' && !isValidTaskId(task.parentId)) {
+    return '"parentId" must be a task id or null.';
+  }
+  for (const field of ['linkedTaskIds', 'tags']) {
+    if (task[field] !== undefined && (!Array.isArray(task[field]) || task[field].some(v => typeof v !== 'string'))) {
+      return `"${field}" must be an array of strings.`;
+    }
+  }
+  for (const field of ['history', 'comments', 'attachments']) {
+    if (task[field] !== undefined && !Array.isArray(task[field])) return `"${field}" must be an array.`;
+  }
+  for (const field of ['name', 'status', 'priority', 'type', 'assignee']) {
+    if (task[field] !== undefined && task[field] !== null && typeof task[field] !== 'string') {
+      return `"${field}" must be a string.`;
+    }
+  }
+  return null;
+}
+
+function parseNonNegativeInt(raw, fallback) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+/**
+ * Translates GET /api/tasks query parameters into a MongoDB filter and paging.
+ * `status` accepts a comma-separated list.
+ * @param {URLSearchParams} params
+ * @param {string} projectId
+ */
+function buildTaskQuery(params, projectId) {
+  const filter = { project: projectId };
+  const status = params.get('status');
+  if (status) {
+    const list = status.split(',').map(s => s.trim()).filter(Boolean);
+    if (list.length) filter.status = { $in: list };
+  }
+  for (const [param, field] of [['priority', 'priority'], ['assignee', 'assignee'], ['tag', 'tags'], ['type', 'type']]) {
+    if (params.get(param)) filter[field] = params.get(param);
+  }
+  if (params.get('parentId') !== null) {
+    const pid = params.get('parentId');
+    filter.parentId = (pid === 'null' || pid === '') ? null : pid;
+  }
+  if (params.get('favorite') !== null) {
+    const fav = params.get('favorite');
+    filter.favorite = fav === 'true' || fav === '1';
+  }
+  const requested = parseNonNegativeInt(params.get('limit'), TASKS_MAX_LIMIT);
+  const limit = Math.min(requested === 0 ? TASKS_MAX_LIMIT : requested, TASKS_MAX_LIMIT);
+  const offset = parseNonNegativeInt(params.get('offset'), 0);
+  const search = (params.get('search') || '').trim().toLowerCase();
+  return { filter, limit, offset, search };
+}
+
+/** Case-insensitive match on name, description, OpenSpec id, type, tags and attachment names */
+function taskMatchesSearch(task, term) {
+  if (!term) return true;
+  const text = [task.name, task.description, task['openspec-id'], task.type, ...(Array.isArray(task.tags) ? task.tags : [])]
+    .filter(v => v !== undefined && v !== null)
+    .join(' ')
+    .toLowerCase();
+  if (text.includes(term)) return true;
+  return (Array.isArray(task.attachments) ? task.attachments : [])
+    .some(a => a && typeof a.filename === 'string' && a.filename.toLowerCase().includes(term));
+}
+
+/** API shape of a stored task */
+function normalizeTaskDoc(t) {
+  const copy = {
+    ...t,
+    id: String(t.id || t._id),
+    type: t.type || 'task',
+    parentId: t.parentId || null,
+    linkedTaskIds: Array.isArray(t.linkedTaskIds) ? t.linkedTaskIds : [],
+    favorite: Boolean(t.favorite)
+  };
+  delete copy._id;
+  return copy;
+}
+
+const USERNAME_PATTERN = /^[\w.-]{2,40}$/;
+const PASSWORD_MIN_LENGTH = 8;
+
+/**
+ * Validates the fields an administrator sends to create or update a user.
+ * @param {any} body
+ * @param {{ partial?: boolean }} [opts] - partial: fields are optional (updates).
+ * @returns {{ ok: true, value: object } | { ok: false, error: string }}
+ */
+function validateUserInput(body, { partial = false } = {}) {
+  if (!isPlainObject(body)) return { ok: false, error: 'Body must be a JSON object.' };
+  const value = {};
+  if (!partial || body.username !== undefined) {
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    if (!USERNAME_PATTERN.test(username)) {
+      return { ok: false, error: 'Username must be 2-40 letters, numbers, underscores, dots or hyphens.' };
+    }
+    value.username = username;
+  }
+  if (!partial || body.password !== undefined) {
+    if (typeof body.password !== 'string' || body.password.length < PASSWORD_MIN_LENGTH) {
+      return { ok: false, error: `Password must be at least ${PASSWORD_MIN_LENGTH} characters long.` };
+    }
+    value.password = body.password;
+  }
+  if (body.projects !== undefined) {
+    if (!Array.isArray(body.projects) || body.projects.some(p => typeof p !== 'string' || !p.trim())) {
+      return { ok: false, error: '"projects" must be an array of project ids.' };
+    }
+    value.projects = [...new Set(body.projects.map(p => p.trim()))];
+  }
+  if (body.isAdmin !== undefined) {
+    if (typeof body.isAdmin !== 'boolean') return { ok: false, error: '"isAdmin" must be a boolean.' };
+    value.isAdmin = body.isAdmin;
+  }
+  return { ok: true, value };
+}
+
+/**
+ * Users visible to the requester: admins see everyone; other users only see
+ * people who share a project with them, and only the shared projects.
+ */
+function visibleUsers(users, viewer) {
+  if (viewer && viewer.isAdmin) return users;
+  const mine = new Set(viewer && Array.isArray(viewer.projects) ? viewer.projects : []);
+  return users
+    .map(u => ({ ...u, projects: (u.projects || []).filter(p => mine.has(p)) }))
+    .filter(u => u.projects.length > 0);
+}
+
+/**
+ * Counts failed logins per username and blocks further attempts for a while.
+ */
+class LoginRateLimiter {
+  constructor({ maxAttempts = 10, windowMs = 15 * 60 * 1000, now = () => Date.now() } = {}) {
+    this.maxAttempts = maxAttempts;
+    this.windowMs = windowMs;
+    this.now = now;
+    this.failures = new Map();
+  }
+
+  key(username) {
+    return String(username || '').toLowerCase();
+  }
+
+  /** Milliseconds until the user may try again, or 0 when allowed */
+  retryAfter(username) {
+    const entry = this.failures.get(this.key(username));
+    if (!entry) return 0;
+    const elapsed = this.now() - entry.first;
+    if (elapsed >= this.windowMs) {
+      this.failures.delete(this.key(username));
+      return 0;
+    }
+    return entry.count >= this.maxAttempts ? this.windowMs - elapsed : 0;
+  }
+
+  fail(username) {
+    const k = this.key(username);
+    const entry = this.failures.get(k);
+    if (!entry || this.now() - entry.first >= this.windowMs) {
+      this.failures.set(k, { count: 1, first: this.now() });
+    } else {
+      entry.count += 1;
+    }
+  }
+
+  succeed(username) {
+    this.failures.delete(this.key(username));
+  }
+}
+
+const loginLimiter = new LoginRateLimiter();
+
+/* ------------------------------------------------------------------
+ * Comments. Stored in `task.comments` as a flat list; a reply carries the
+ * `parentId` of the comment it answers, so threads nest to any depth.
+ * ------------------------------------------------------------------ */
+
+const COMMENT_MAX_LENGTH = 20000;
+
+/**
+ * Stable id for comments stored without one (old imports): derived from the
+ * comment's content so every read returns the same id.
+ */
+function legacyCommentId(c, index) {
+  const seed = `${index}|${c && c.timestamp}|${c && c.author}|${c && c.text}`;
+  return 'comm-legacy-' + crypto.createHash('sha1').update(seed).digest('hex').slice(0, 12);
+}
+
+/** API shape of a stored comment */
+function normalizeComment(c, index) {
+  const src = isPlainObject(c) ? c : {};
+  return {
+    ...src,
+    id: typeof src.id === 'string' && src.id ? src.id : legacyCommentId(src, index),
+    parentId: typeof src.parentId === 'string' && src.parentId ? src.parentId : null,
+    author: typeof src.author === 'string' ? src.author : '',
+    text: src.deleted ? '' : (typeof src.text === 'string' ? src.text : ''),
+    mentions: Array.isArray(src.mentions) ? src.mentions : [],
+    timestamp: src.timestamp || null,
+    deleted: Boolean(src.deleted)
+  };
+}
+
+function normalizeComments(list) {
+  return (Array.isArray(list) ? list : []).map(normalizeComment);
+}
+
+/**
+ * Nests a flat comment list into threads (`replies` arrays), oldest first.
+ * Replies whose parent is missing are shown at the top level so nothing is lost.
+ */
+function buildCommentTree(comments) {
+  const nodes = new Map(comments.map(c => [c.id, { ...c, replies: [] }]));
+  const roots = [];
+  const byTime = (a, b) => String(a.timestamp || '').localeCompare(String(b.timestamp || ''));
+  for (const node of nodes.values()) {
+    const parent = node.parentId && node.parentId !== node.id ? nodes.get(node.parentId) : null;
+    (parent ? parent.replies : roots).push(node);
+  }
+  const sortDeep = (list) => { list.sort(byTime); list.forEach(n => sortDeep(n.replies)); return list; };
+  return sortDeep(roots);
+}
+
+/** Ids of `rootId` and every reply below it */
+function commentSubtreeIds(comments, rootId) {
+  const ids = new Set([rootId]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const c of comments) {
+      if (c.parentId && ids.has(c.parentId) && !ids.has(c.id)) { ids.add(c.id); grew = true; }
+    }
+  }
+  return ids;
+}
+
+/** Comment text from a request body: trimmed, non-empty and bounded */
+function validateCommentText(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return { ok: false, error: 'Comment "text" is required.' };
+  if (raw.length > COMMENT_MAX_LENGTH) return { ok: false, error: `Comment text is limited to ${COMMENT_MAX_LENGTH} characters.` };
+  return { ok: true, text: raw.trim() };
+}
+
+/**
+ * `@username` mentions in text, as canonical names from `candidates`.
+ * Mirrors js/mentions.js: longest names win, so "@ana.maria" never counts as "@ana".
+ */
+function extractMentions(text, candidates) {
+  const source = String(text || '');
+  const lower = source.toLowerCase();
+  const boundary = (ch) => !ch || !/[\w@.-]/.test(ch);
+  const names = [...new Set((candidates || []).filter(n => typeof n === 'string' && n))]
+    .sort((a, b) => b.length - a.length);
+  const found = [];
+  const taken = [];
+  for (const name of names) {
+    const needle = '@' + name.toLowerCase();
+    let from = 0;
+    let idx;
+    while ((idx = lower.indexOf(needle, from)) !== -1) {
+      const end = idx + needle.length;
+      from = end;
+      if (!boundary(source[idx - 1]) || !boundary(source[end])) continue;
+      if (taken.some(([s, e]) => idx < e && end > s)) continue;
+      taken.push([idx, end]);
+      if (!found.includes(name)) found.push(name);
+    }
+  }
+  return found;
+}
+
+/** Who may edit or delete a comment: its author or an administrator */
+function canModifyComment(comment, user) {
+  if (user && user.isAdmin) return true;
+  return Boolean(user && user.username && comment.author &&
+    comment.author.toLowerCase() === String(user.username).toLowerCase());
+}
+
+/**
+ * Notifications for a new comment: its mentions and, for a reply, the author
+ * of the parent comment. Never notifies the actor or the same person twice.
+ */
+function commentNotifications({ comment, parent, task, projectId, projectName, actor, now = new Date() }) {
+  const out = [];
+  const seen = new Set([String(actor).toLowerCase()]);
+  const excerpt = comment.text.length > 140 ? comment.text.slice(0, 137) + '…' : comment.text;
+  const push = (recipient, type) => {
+    const key = String(recipient || '').toLowerCase();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      _id: `ntf-${crypto.randomUUID()}`,
+      recipient,
+      recipientLower: key,
+      type,
+      project: projectId,
+      projectName: projectName || projectId,
+      taskId: String(task.id || task._id),
+      taskName: task.name || null,
+      actor,
+      data: { commentId: comment.id, parentId: comment.parentId, excerpt },
+      createdAt: now.toISOString(),
+      read: false
+    });
+  };
+  if (parent && !parent.deleted) push(parent.author, 'comment_reply');
+  comment.mentions.forEach(m => push(m, 'mention'));
+  return out;
+}
+
+/**
+ * Gives comments stored without an id the id that reads already show, so
+ * replies and edits can point at them. Only touches entries still missing it.
+ */
+async function persistLegacyCommentIds(tasksCol, task, taskFilter) {
+  const raw = Array.isArray(task.comments) ? task.comments : [];
+  const set = {};
+  const filter = { ...taskFilter };
+  raw.forEach((c, i) => {
+    if (isPlainObject(c) && !(typeof c.id === 'string' && c.id)) {
+      set[`comments.${i}.id`] = legacyCommentId(c, i);
+      filter[`comments.${i}.id`] = { $exists: false };
+    }
+  });
+  if (Object.keys(set).length) await tasksCol.updateOne(filter, { $set: set });
+}
+
+/** Usernames that can be mentioned in a project: its members and the administrators */
+async function projectUsernames(projectId) {
+  const users = await mongoDb.collection('users')
+    .find({ $or: [{ projects: projectId }, { isAdmin: true }] }, { projection: { username: 1 } })
+    .toArray();
+  return users.map(u => u.username).filter(Boolean);
+}
+
+/** Parses a JSON request body; throws an error carrying status 400 when it is malformed */
+async function readJson(req) {
+  const body = await readBody(req);
+  try {
+    return JSON.parse(body.toString('utf8'));
+  } catch (err) {
+    throw Object.assign(new Error('Invalid JSON: ' + err.message), { status: 400 });
+  }
+}
+
+/**
+ * Re-reads the token's user so deleted accounts lose access and role or
+ * project changes apply at once instead of when the token expires.
+ * @returns {Promise<boolean>} false when the account no longer exists.
+ */
+async function refreshAuthenticatedUser(req) {
+  if (!mongoDb || !req.user || !req.user.username) return true;
+  const userDoc = await mongoDb.collection('users').findOne(
+    { usernameLower: String(req.user.username).toLowerCase() },
+    { projection: { projects: 1, isAdmin: 1, username: 1 } }
+  );
+  if (!userDoc) return false;
+  req.user.isAdmin = Boolean(userDoc.isAdmin);
+  req.user.projects = Array.isArray(userDoc.projects) ? userDoc.projects : ['project-ludum'];
+  return true;
+}
+
 /** Projects the authenticated user belongs to, read fresh from the users collection */
 async function loadUserProjects(req) {
   let projects = req.user && Array.isArray(req.user.projects) ? req.user.projects : [];
@@ -786,25 +1182,11 @@ async function handleApi(req, res, pathname, cors) {
         return sendJson(res, 403, { ok: false, error: 'Bootstrap registration is disabled because users already exist.' }, cors);
       }
 
-      const body = await readBody(req);
-      let parsed;
-      try {
-        parsed = JSON.parse(body.toString('utf8'));
-      } catch (err) {
-        return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + err.message }, cors);
+      const input = validateUserInput(await readJson(req));
+      if (!input.ok) {
+        return sendJson(res, 400, { ok: false, error: input.error }, cors);
       }
-      const username = (parsed && parsed.username ? String(parsed.username) : '').trim();
-      const password = parsed && parsed.password ? String(parsed.password) : '';
-
-      if (!username || username.length < 2 || username.length > 40) {
-        return sendJson(res, 400, { ok: false, error: 'Username must be between 2 and 40 characters.' }, cors);
-      }
-      if (!/^[\w.-]+$/.test(username)) {
-        return sendJson(res, 400, { ok: false, error: 'Username can only contain letters, numbers, underscores, dots, and hyphens.' }, cors);
-      }
-      if (!password || password.length < 3) {
-        return sendJson(res, 400, { ok: false, error: 'Password must be at least 3 characters long.' }, cors);
-      }
+      const { username, password } = input.value;
 
       const passwordHash = hashPassword(password);
       const userDoc = {
@@ -823,6 +1205,7 @@ async function handleApi(req, res, pathname, cors) {
         user: { username, projects: ['project-ludum'], isAdmin: true, createdAt: userDoc.createdAt }
       }, cors);
     } catch (err) {
+      if (err.status) throw err;
       return sendJson(res, 500, { ok: false, error: 'Failed to bootstrap administrator: ' + err.message }, cors);
     }
   }
@@ -835,25 +1218,11 @@ async function handleApi(req, res, pathname, cors) {
     if (!isAdminUser(req)) {
       return sendJson(res, 403, { ok: false, error: 'Public registration is disabled. Only administrators can create users.' }, cors);
     }
-    const body = await readBody(req);
-    let parsed;
-    try {
-      parsed = JSON.parse(body.toString('utf8'));
-    } catch (err) {
-      return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + err.message }, cors);
+    const input = validateUserInput(await readJson(req));
+    if (!input.ok) {
+      return sendJson(res, 400, { ok: false, error: input.error }, cors);
     }
-    const username = (parsed && parsed.username ? String(parsed.username) : '').trim();
-    const password = parsed && parsed.password ? String(parsed.password) : '';
-
-    if (!username || username.length < 2 || username.length > 40) {
-      return sendJson(res, 400, { ok: false, error: 'Username must be between 2 and 40 characters.' }, cors);
-    }
-    if (!/^[\w.-]+$/.test(username)) {
-      return sendJson(res, 400, { ok: false, error: 'Username can only contain letters, numbers, underscores, dots, and hyphens.' }, cors);
-    }
-    if (!password || password.length < 3) {
-      return sendJson(res, 400, { ok: false, error: 'Password must be at least 3 characters long.' }, cors);
-    }
+    const { username, password } = input.value;
 
     try {
       const usersCol = mongoDb.collection('users');
@@ -863,8 +1232,8 @@ async function handleApi(req, res, pathname, cors) {
         return sendJson(res, 409, { ok: false, error: 'Username is already taken. Please choose another.' }, cors);
       }
 
-      const projects = Array.isArray(parsed.projects) && parsed.projects.length > 0
-        ? parsed.projects
+      const projects = input.value.projects && input.value.projects.length > 0
+        ? input.value.projects
         : ['project-ludum'];
       const passwordHash = hashPassword(password);
       const userDoc = {
@@ -872,14 +1241,13 @@ async function handleApi(req, res, pathname, cors) {
         usernameLower: lower,
         password: passwordHash,
         projects,
-        isAdmin: Boolean(parsed.isAdmin),
+        isAdmin: Boolean(input.value.isAdmin),
         createdAt: new Date().toISOString()
       };
       await usersCol.insertOne(userDoc);
-      const token = createToken(username, projects, userDoc.isAdmin);
+      // No token for the new account: the administrator must not act as that user
       return sendJson(res, 201, {
         ok: true,
-        token,
         user: { username, projects, isAdmin: userDoc.isAdmin, createdAt: userDoc.createdAt }
       }, cors);
     } catch (err) {
@@ -892,18 +1260,18 @@ async function handleApi(req, res, pathname, cors) {
     if (!mongoDb) {
       return sendJson(res, 403, { ok: false, error: 'Not connected to MongoDB. Please connect first.' }, cors);
     }
-    const body = await readBody(req);
-    let parsed;
-    try {
-      parsed = JSON.parse(body.toString('utf8'));
-    } catch (err) {
-      return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + err.message }, cors);
-    }
-    const username = (parsed && parsed.username ? String(parsed.username) : '').trim();
-    const password = parsed && parsed.password ? String(parsed.password) : '';
+    const parsed = await readJson(req);
+    const username = (parsed && typeof parsed.username === 'string' ? parsed.username : '').trim();
+    const password = parsed && typeof parsed.password === 'string' ? parsed.password : '';
 
     if (!username || !password) {
       return sendJson(res, 400, { ok: false, error: 'Username and password are required.' }, cors);
+    }
+
+    const waitMs = loginLimiter.retryAfter(username);
+    if (waitMs > 0) {
+      return sendJson(res, 429, { ok: false, error: 'Too many failed login attempts. Try again later.' },
+        { ...cors, 'Retry-After': String(Math.ceil(waitMs / 1000)) });
     }
 
     try {
@@ -911,8 +1279,10 @@ async function handleApi(req, res, pathname, cors) {
       const lower = username.toLowerCase();
       const userDoc = await usersCol.findOne({ usernameLower: lower });
       if (!userDoc || !verifyPassword(password, userDoc.password)) {
+        loginLimiter.fail(username);
         return sendJson(res, 401, { ok: false, error: 'Invalid username or password.' }, cors);
       }
+      loginLimiter.succeed(username);
 
       const userProjects = Array.isArray(userDoc.projects) && userDoc.projects.length > 0
         ? userDoc.projects
@@ -946,12 +1316,12 @@ async function handleApi(req, res, pathname, cors) {
         .find({}, { projection: { password: 0 } })
         .sort({ username: 1 })
         .toArray();
-      const users = list.map(u => ({
+      const users = visibleUsers(list.map(u => ({
         username: u.username,
         projects: Array.isArray(u.projects) && u.projects.length > 0 ? u.projects : ['project-ludum'],
         isAdmin: Boolean(u.isAdmin),
         createdAt: u.createdAt
-      }));
+      })), req.user);
       return sendJson(res, 200, { ok: true, users }, cors);
     } catch (err) {
       return sendJson(res, 500, { ok: false, error: err.message }, cors);
@@ -988,34 +1358,23 @@ async function handleApi(req, res, pathname, cors) {
 
     // POST /api/admin/users -> Create user
     if (req.method === 'POST' && !subpath) {
-      const body = await readBody(req);
-      let parsed;
-      try { parsed = JSON.parse(body.toString('utf8')); } catch (e) {
-        return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + e.message }, cors);
+      const input = validateUserInput(await readJson(req));
+      if (!input.ok) {
+        return sendJson(res, 400, { ok: false, error: input.error }, cors);
       }
-      const username = (parsed.username || '').trim();
-      const password = parsed.password || '';
-      if (!username || username.length < 2 || username.length > 40) {
-        return sendJson(res, 400, { ok: false, error: 'Username must be between 2 and 40 characters.' }, cors);
-      }
-      if (!/^[\w.-]+$/.test(username)) {
-        return sendJson(res, 400, { ok: false, error: 'Username contains invalid characters.' }, cors);
-      }
-      if (!password || password.length < 3) {
-        return sendJson(res, 400, { ok: false, error: 'Password must be at least 3 characters long.' }, cors);
-      }
+      const { username, password } = input.value;
       const lower = username.toLowerCase();
       const existing = await usersCol.findOne({ usernameLower: lower });
       if (existing) {
         return sendJson(res, 409, { ok: false, error: 'Username already exists.' }, cors);
       }
-      const projects = Array.isArray(parsed.projects) && parsed.projects.length > 0 ? parsed.projects : ['project-ludum'];
+      const projects = input.value.projects && input.value.projects.length > 0 ? input.value.projects : ['project-ludum'];
       const userDoc = {
         username,
         usernameLower: lower,
         password: hashPassword(password),
         projects,
-        isAdmin: Boolean(parsed.isAdmin),
+        isAdmin: Boolean(input.value.isAdmin),
         createdAt: new Date().toISOString()
       };
       await usersCol.insertOne(userDoc);
@@ -1028,21 +1387,20 @@ async function handleApi(req, res, pathname, cors) {
     // PUT /api/admin/users/:username -> Update user projects/password/isAdmin
     if (req.method === 'PUT' && subpath) {
       const targetUser = decodeURIComponent(subpath);
-      const body = await readBody(req);
-      let parsed;
-      try { parsed = JSON.parse(body.toString('utf8')); } catch (e) {
-        return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + e.message }, cors);
+      const parsed = await readJson(req);
+      if (isPlainObject(parsed) && parsed.password === '') delete parsed.password;
+      const input = validateUserInput(isPlainObject(parsed) ? { ...parsed, username: undefined } : parsed, { partial: true });
+      if (!input.ok) {
+        return sendJson(res, 400, { ok: false, error: input.error }, cors);
+      }
+      const isSelf = req.user && String(req.user.username || '').toLowerCase() === targetUser.toLowerCase();
+      if (isSelf && input.value.isAdmin === false) {
+        return sendJson(res, 400, { ok: false, error: 'You cannot remove your own administrator role.' }, cors);
       }
       const updateFields = {};
-      if (Array.isArray(parsed.projects)) {
-        updateFields.projects = parsed.projects;
-      }
-      if (typeof parsed.isAdmin === 'boolean') {
-        updateFields.isAdmin = parsed.isAdmin;
-      }
-      if (parsed.password && parsed.password.length >= 3) {
-        updateFields.password = hashPassword(parsed.password);
-      }
+      if (input.value.projects) updateFields.projects = input.value.projects;
+      if (input.value.isAdmin !== undefined) updateFields.isAdmin = input.value.isAdmin;
+      if (input.value.password) updateFields.password = hashPassword(input.value.password);
       updateFields.updatedAt = new Date().toISOString();
 
       const result = await usersCol.updateOne(
@@ -1093,13 +1451,13 @@ async function handleApi(req, res, pathname, cors) {
     if (req.method === 'POST') {
       const body = await readBody(req);
       let parsed;
-      try { parsed = JSON.parse(body.toString('utf8')); } catch (e) {
+      try { parsed = JSON.parse(body.toString('utf8')) || {}; } catch (e) {
         return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + e.message }, cors);
       }
 
-      const id = (parsed.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
-      const name = (parsed.name || '').trim();
-      const description = (parsed.description || '').trim();
+      const id = str(parsed.id).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+      const name = str(parsed.name);
+      const description = str(parsed.description);
 
       if (!id || id.length < 2) {
         return sendJson(res, 400, { ok: false, error: 'Project ID is required (min 2 alphanumeric/hyphen characters).' }, cors);
@@ -1223,75 +1581,37 @@ async function handleApi(req, res, pathname, cors) {
 
     if (req.method === 'GET') {
       try {
-        // Parse query parameters for filtering/pagination
         const urlObj = new URL(req.url, 'http://localhost');
-        const queryParams = new URLSearchParams(urlObj.search);
+        const { filter, limit, offset, search } = buildTaskQuery(urlObj.searchParams, projectId);
+        const tasksCol = mongoDb.collection('tasks');
+        const sort = { board_order: 1, updated_at: -1 };
 
-        const filter = { project: projectId };
-        // Build MongoDB filter from query params
-        if (queryParams.get('status')) filter.status = { $in: [queryParams.get('status')] };
-        if (queryParams.get('priority')) filter.priority = queryParams.get('priority');
-        if (queryParams.get('assignee')) filter.assignee = queryParams.get('assignee');
-        if (queryParams.get('tag')) filter.tags = queryParams.get('tag');
-        if (queryParams.get('type')) filter.type = queryParams.get('type');
-        if (queryParams.get('parentId') !== null) {
-          const pid = queryParams.get('parentId');
-          filter.parentId = (pid === 'null' || pid === '') ? null : pid;
+        let total;
+        let page;
+        if (search) {
+          // Free-text search runs before paging so `total` counts every match
+          const matches = (await tasksCol.find(filter).sort(sort).toArray())
+            .map(normalizeTaskDoc)
+            .filter(t => taskMatchesSearch(t, search));
+          total = matches.length;
+          page = matches.slice(offset, offset + limit);
+        } else {
+          [total, page] = await Promise.all([
+            tasksCol.countDocuments(filter),
+            tasksCol.find(filter).sort(sort).skip(offset).limit(limit).toArray()
+          ]);
+          page = page.map(normalizeTaskDoc);
         }
-        if (queryParams.get('favorite') !== null) {
-          const fav = queryParams.get('favorite');
-          filter.favorite = fav === 'true' || fav === '1';
-        }
 
-        let query = mongoDb.collection('tasks').find(filter || {}).sort({ board_order: 1, updated_at: -1 });
-
-        // Pagination
-        const limit = parseInt(queryParams.get('limit') || '5000', 10);
-        const offset = parseInt(queryParams.get('offset') || '0', 10);
-        if (!isNaN(limit) && limit > 0) query = query.limit(limit);
-        if (!isNaN(offset) && offset > 0) query = query.skip(offset);
-
-        const rawTasks = await query.toArray();
-        const normalized = rawTasks.map(t => {
-          const id = t.id || t._id;
-          const copy = {
-            ...t,
-            id: String(id),
-            type: t.type || 'task',
-            parentId: t.parentId || null,
-            linkedTaskIds: Array.isArray(t.linkedTaskIds) ? t.linkedTaskIds : [],
-            favorite: Boolean(t.favorite)
-          };
-          delete copy._id;
-          return copy;
-        });
-
-        // Load tag registry
         const tagDoc = await mongoDb.collection('tags').findOne({ _id: tagRegistryId(projectId) }).catch(() => null);
         const tags = tagDoc && Array.isArray(tagDoc.tags) ? tagDoc.tags : [];
 
-        // Optional search via query param (client-side filtering still possible)
-        const search = queryParams.get('search');
-        let finalTasks = normalized;
-        if (search) {
-          const term = search.toLowerCase();
-          finalTasks = normalized.filter(t => {
-            const text = [t.name, t.description, t['openspec-id'], t.type, ...(t.tags || [])]
-              .join(' ').toLowerCase();
-            return text.includes(term) || (t.attachments || []).some(a => a.filename.toLowerCase().includes(term));
-          });
-        }
-
         return sendJson(res, 200, {
+          ok: true,
           projectId,
           tags,
-          tasks: finalTasks,
-          pagination: {
-            total: normalized.length,
-            returned: finalTasks.length,
-            limit: parseInt(queryParams.get('limit') || '5000', 10),
-            offset: parseInt(queryParams.get('offset') || '0', 10)
-          }
+          tasks: page,
+          pagination: { total, returned: page.length, limit, offset }
         }, cors);
       } catch (err) {
         return sendJson(res, 500, { ok: false, error: 'Failed to read tasks from MongoDB: ' + err.message }, cors);
@@ -1299,16 +1619,14 @@ async function handleApi(req, res, pathname, cors) {
     }
 
     if (req.method === 'PUT' || req.method === 'POST') {
-      const body = await readBody(req);
-      let parsed;
-      try {
-        parsed = JSON.parse(body.toString('utf8'));
-      } catch (err) {
-        return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + err.message }, cors);
-      }
+      const parsed = await readJson(req);
 
       // Check if this is a single task creation via POST
       if (req.method === 'POST' && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && !Array.isArray(parsed.tasks) && (parsed.name || parsed.nombre)) {
+        const invalid = validateTaskPayload({ ...parsed, name: parsed.name || parsed.nombre });
+        if (invalid) {
+          return sendJson(res, 400, { ok: false, error: invalid }, cors);
+        }
         try {
           const now = new Date().toISOString();
           const taskName = (parsed.name || parsed.nombre).trim();
@@ -1361,6 +1679,20 @@ async function handleApi(req, res, pathname, cors) {
       const tasksList = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.tasks) ? parsed.tasks : null);
       if (!tasksList) {
         return sendJson(res, 400, { ok: false, error: 'JSON payload must contain an array of tasks or { tags, tasks }' }, cors);
+      }
+      for (let i = 0; i < tasksList.length; i++) {
+        const invalid = validateTaskPayload(tasksList[i], { requireId: true });
+        if (invalid) {
+          return sendJson(res, 400, { ok: false, error: `Task #${i}: ${invalid}` }, cors);
+        }
+      }
+      const seenIds = new Set();
+      for (const t of tasksList) {
+        const id = t.id || t._id;
+        if (seenIds.has(id)) {
+          return sendJson(res, 400, { ok: false, error: `Duplicate task id "${id}".` }, cors);
+        }
+        seenIds.add(id);
       }
 
       try {
@@ -1429,17 +1761,7 @@ async function handleApi(req, res, pathname, cors) {
         if (!doc) {
           return sendJson(res, 404, { ok: false, error: 'Task not found' }, cors);
         }
-        const id = doc.id || doc._id;
-        const normalized = {
-          ...doc,
-          id: String(id),
-          type: doc.type || 'task',
-          parentId: doc.parentId || null,
-          linkedTaskIds: Array.isArray(doc.linkedTaskIds) ? doc.linkedTaskIds : [],
-          favorite: Boolean(doc.favorite)
-        };
-        delete normalized._id;
-        return sendJson(res, 200, { ok: true, task: normalized, projectId }, cors);
+        return sendJson(res, 200, { ok: true, task: normalizeTaskDoc(doc), projectId }, cors);
       } catch (err) {
         return sendJson(res, 500, { ok: false, error: err.message }, cors);
       }
@@ -1447,6 +1769,10 @@ async function handleApi(req, res, pathname, cors) {
 
     if (req.method === 'DELETE') {
       try {
+        const exists = await mongoDb.collection('tasks').findOne({ _id: taskId, project: projectId }, { projection: { _id: 1 } });
+        if (!exists) {
+          return sendJson(res, 404, { ok: false, error: 'Task not found' }, cors);
+        }
         const descendantIds = await getAllDescendantIds(mongoDb, projectId, taskId);
         const allIdsToDelete = [taskId, ...descendantIds];
         await mongoDb.collection('tasks').deleteMany({ project: projectId, _id: { $in: allIdsToDelete } });
@@ -1462,9 +1788,16 @@ async function handleApi(req, res, pathname, cors) {
     }
 
     if (req.method === 'PUT') {
+      const task = await readJson(req);
+      const invalid = validateTaskPayload(task);
+      if (invalid) {
+        return sendJson(res, 400, { ok: false, error: invalid }, cors);
+      }
+      const bodyId = task.id !== undefined ? task.id : task._id;
+      if (bodyId !== undefined && bodyId !== taskId) {
+        return sendJson(res, 400, { ok: false, error: 'Task id in the body does not match the URL.' }, cors);
+      }
       try {
-        const body = await readBody(req);
-        const task = JSON.parse(body.toString('utf8'));
         const now = new Date().toISOString();
 
         // Hierarchy validation: self-referencing check
@@ -1499,12 +1832,13 @@ async function handleApi(req, res, pathname, cors) {
             : (Array.isArray(existing.linkedTaskIds) ? existing.linkedTaskIds : []);
           // Preserve created_at, update updated_at
           task.updated_at = now;
-          if (!task.history) task.history = existing.history || [];
+          delete task.created_at;
+          if (!task.history) task.history = Array.isArray(existing.history) ? [...existing.history] : [];
 
           // If status changed, append a history entry
           const prevStatus = existing.status;
           const newStatus = task.status;
-          if (prevStatus !== newStatus) {
+          if (newStatus !== undefined && prevStatus !== newStatus) {
             task.history.push({
               from_status: prevStatus || null,
               to_status: newStatus,
@@ -1525,23 +1859,190 @@ async function handleApi(req, res, pathname, cors) {
         }
 
         task.project = projectId;
+        const clash = existing ? null : await mongoDb.collection('tasks').findOne({ _id: taskId, project: { $ne: projectId } }, { projection: { _id: 1 } });
+        if (clash) {
+          return sendJson(res, 409, { ok: false, error: `Task id "${taskId}" is already used by another project.` }, cors);
+        }
         await mongoDb.collection('tasks').updateOne({ _id: taskId, project: projectId }, { $set: task }, { upsert: true });
-        return sendJson(res, 200, { ok: true, projectId }, cors);
+        const saved = await mongoDb.collection('tasks').findOne({ _id: taskId, project: projectId });
+        return sendJson(res, existing ? 200 : 201, { ok: true, task: normalizeTaskDoc(saved || task), projectId }, cors);
       } catch (err) {
         return sendJson(res, 500, { ok: false, error: err.message }, cors);
       }
     }
   }
 
+  // 5.1 Comments and replies: /api/tasks/<id>/comments[/<commentId>]
+  const commentMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/comments(?:\/([^/]+))?\/?$/);
+  if (commentMatch) {
+    const projCtx = await resolveProjectContext(req);
+    if (!projCtx.ok) {
+      return sendJson(res, projCtx.status, { ok: false, error: projCtx.error }, cors);
+    }
+    const projectId = projCtx.projectId;
+    const taskId = decodeURIComponent(commentMatch[1]);
+    const commentId = commentMatch[2] ? decodeURIComponent(commentMatch[2]) : null;
+    const tasksCol = mongoDb.collection('tasks');
+    const taskFilter = { _id: taskId, project: projectId };
+
+    if (!['GET', 'POST', 'PUT', 'DELETE'].includes(req.method) || (!commentId && ['PUT', 'DELETE'].includes(req.method))) {
+      return sendJson(res, 405, { ok: false, error: `Method ${req.method} not allowed here` }, cors);
+    }
+
+    const task = await tasksCol.findOne(taskFilter);
+    if (!task) {
+      return sendJson(res, 404, { ok: false, error: 'Task not found' }, cors);
+    }
+    if (req.method !== 'GET') {
+      await persistLegacyCommentIds(tasksCol, task, taskFilter);
+    }
+    const comments = normalizeComments(task.comments);
+    const index = commentId ? comments.findIndex(c => c.id === commentId) : -1;
+    const target = index >= 0 ? comments[index] : null;
+    if (commentId && !target) {
+      return sendJson(res, 404, { ok: false, error: 'Comment not found' }, cors);
+    }
+
+    // GET /comments (?tree=true nests replies) and GET /comments/<id> (with its replies)
+    if (req.method === 'GET') {
+      if (target) {
+        const ids = commentSubtreeIds(comments, target.id);
+        // The target's own parent is outside the subtree, so it comes back as the single root
+        const [thread] = buildCommentTree(comments.filter(c => ids.has(c.id)));
+        return sendJson(res, 200, { ok: true, comment: thread, projectId }, cors);
+      }
+      const tree = new URL(req.url, 'http://localhost').searchParams.get('tree') === 'true';
+      return sendJson(res, 200, {
+        ok: true,
+        taskId,
+        count: comments.filter(c => !c.deleted).length,
+        comments: tree ? buildCommentTree(comments) : comments,
+        projectId
+      }, cors);
+    }
+
+    // DELETE carries no body
+    const parsed = req.method === 'DELETE' ? {} : await readJson(req);
+    if (!isPlainObject(parsed)) {
+      return sendJson(res, 400, { ok: false, error: 'Body must be a JSON object.' }, cors);
+    }
+    const now = new Date().toISOString();
+
+    // POST /comments { text, parentId? } or POST /comments/<id> { text } (reply to <id>)
+    if (req.method === 'POST') {
+      const text = validateCommentText(parsed.text);
+      if (!text.ok) return sendJson(res, 400, { ok: false, error: text.error }, cors);
+
+      let parent = target;
+      if (!parent && parsed.parentId !== undefined && parsed.parentId !== null) {
+        if (typeof parsed.parentId !== 'string' || !parsed.parentId) {
+          return sendJson(res, 400, { ok: false, error: '"parentId" must be a comment id or null.' }, cors);
+        }
+        parent = comments.find(c => c.id === parsed.parentId) || null;
+        if (!parent) {
+          return sendJson(res, 400, { ok: false, error: `Parent comment "${parsed.parentId}" does not exist in this task.` }, cors);
+        }
+      }
+      if (parent && parent.deleted) {
+        return sendJson(res, 400, { ok: false, error: 'Cannot reply to a deleted comment.' }, cors);
+      }
+
+      const comment = {
+        id: `comm-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+        parentId: parent ? parent.id : null,
+        author: req.user.username,
+        text: text.text,
+        mentions: extractMentions(text.text, await projectUsernames(projectId)),
+        timestamp: now
+      };
+      await tasksCol.updateOne(taskFilter, { $push: { comments: comment }, $set: { updated_at: now } });
+
+      const notifications = commentNotifications({
+        comment, parent, task, projectId, projectName: projCtx.project.name, actor: req.user.username
+      });
+      if (notifications.length) {
+        await mongoDb.collection('notifications').insertMany(notifications, { ordered: false })
+          .catch(err => console.warn('[Comments] Could not store notifications:', err.message));
+      }
+      return sendJson(res, 201, { ok: true, comment: normalizeComment(comment), projectId }, cors);
+    }
+
+    if (!canModifyComment(target, req.user)) {
+      return sendJson(res, 403, { ok: false, error: 'Only the author or an administrator can change this comment.' }, cors);
+    }
+    // Guard every positional update: if the list shifted meanwhile, report a conflict
+    const atIndex = { ...taskFilter, [`comments.${index}.id`]: target.id };
+
+    // PUT /comments/<id> { text }
+    if (req.method === 'PUT') {
+      if (target.deleted) {
+        return sendJson(res, 409, { ok: false, error: 'A deleted comment cannot be edited.' }, cors);
+      }
+      const text = validateCommentText(parsed.text);
+      if (!text.ok) return sendJson(res, 400, { ok: false, error: text.error }, cors);
+      const mentions = extractMentions(text.text, await projectUsernames(projectId));
+      const result = await tasksCol.updateOne(atIndex, {
+        $set: {
+          [`comments.${index}.text`]: text.text,
+          [`comments.${index}.mentions`]: mentions,
+          [`comments.${index}.editedAt`]: now,
+          updated_at: now
+        }
+      });
+      if (result.matchedCount === 0) {
+        return sendJson(res, 409, { ok: false, error: 'The comments changed meanwhile. Reload and try again.' }, cors);
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        comment: { ...target, text: text.text, mentions, editedAt: now },
+        projectId
+      }, cors);
+    }
+
+    // DELETE /comments/<id>: a comment with replies keeps its place in the thread
+    if (req.method === 'DELETE') {
+      if (comments.some(c => c.parentId === target.id)) {
+        const result = await tasksCol.updateOne(atIndex, {
+          $set: {
+            [`comments.${index}.deleted`]: true,
+            [`comments.${index}.text`]: '',
+            [`comments.${index}.mentions`]: [],
+            [`comments.${index}.deletedAt`]: now,
+            [`comments.${index}.deletedBy`]: req.user.username,
+            updated_at: now
+          }
+        });
+        if (result.matchedCount === 0) {
+          return sendJson(res, 409, { ok: false, error: 'The comments changed meanwhile. Reload and try again.' }, cors);
+        }
+        return sendJson(res, 200, { ok: true, mode: 'soft', removedIds: [], projectId }, cors);
+      }
+
+      // Hard delete, then drop deleted ancestors that no longer have replies
+      const removedIds = [target.id];
+      let parentId = target.parentId;
+      while (parentId) {
+        const p = comments.find(c => c.id === parentId);
+        if (!p || !p.deleted) break;
+        const otherReplies = comments.some(c => c.parentId === p.id && !removedIds.includes(c.id));
+        if (otherReplies) break;
+        removedIds.push(p.id);
+        parentId = p.parentId;
+      }
+      await tasksCol.updateOne(taskFilter, { $pull: { comments: { id: { $in: removedIds } } }, $set: { updated_at: now } });
+      return sendJson(res, 200, { ok: true, mode: 'hard', removedIds, projectId }, cors);
+    }
+  }
+
   // 6. Attachment endpoints: /api/tasks/<id>/attachments
-  const taskAttachmentsMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/attachments\/?(.*)$/);
+  const taskAttachmentsMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/attachments\/?$/);
   if (taskAttachmentsMatch) {
     const projCtx = await resolveProjectContext(req);
     if (!projCtx.ok) {
       return sendJson(res, projCtx.status, { ok: false, error: projCtx.error }, cors);
     }
     const projectId = projCtx.projectId;
-    const taskId = encodeURIComponent(taskAttachmentsMatch[1]);
+    const taskId = decodeURIComponent(taskAttachmentsMatch[1]);
 
     if (req.method === 'GET') {
       // List attachments
@@ -1585,10 +2086,11 @@ async function handleApi(req, res, pathname, cors) {
     if (req.method === 'DELETE') {
       // Delete all attachments for a task
       try {
-        await mongoDb.collection('tasks').updateOne(
+        const result = await mongoDb.collection('tasks').updateOne(
           { _id: taskId, project: projectId },
           { $set: { 'attachments': [], 'updated_at': new Date().toISOString() } }
         );
+        if (result.matchedCount === 0) return sendJson(res, 404, { ok: false, error: 'Task not found' }, cors);
         return sendJson(res, 200, { ok: true, message: 'All attachments deleted' }, cors);
       } catch (err) {
         return sendJson(res, 500, { ok: false, error: err.message }, cors);
@@ -1716,7 +2218,7 @@ async function handleApi(req, res, pathname, cors) {
   if (pathname === '/api/attachments' && req.method === 'GET') {
     const projCtx = await resolveProjectContext(req);
     if (!projCtx.ok) {
-      return sendJson(res, 200, [], cors);
+      return sendJson(res, projCtx.status, { ok: false, error: projCtx.error }, cors);
     }
     const projectId = projCtx.projectId;
     try {
@@ -1908,7 +2410,7 @@ async function handleApi(req, res, pathname, cors) {
     if (req.method === 'POST' && !segment) {
       const body = await readBody(req);
       let parsed;
-      try { parsed = JSON.parse(body.toString('utf8')); } catch (e) {
+      try { parsed = JSON.parse(body.toString('utf8')) || {}; } catch (e) {
         return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + e.message }, cors);
       }
       const projects = req.user.isAdmin ? [] : await loadUserProjects(req);
@@ -1962,10 +2464,10 @@ async function handleApi(req, res, pathname, cors) {
     }
 
     if (req.method === 'POST') {
+      const parsed = await readJson(req);
       try {
-        const body = await readBody(req);
-        const parsed = JSON.parse(body.toString('utf8'));
-        const tagName = (parsed.tag || parsed.name || '').trim();
+        const raw = isPlainObject(parsed) ? (parsed.tag || parsed.name) : null;
+        const tagName = typeof raw === 'string' ? raw.trim() : '';
         if (!tagName) {
           return sendJson(res, 400, { ok: false, error: 'Tag name is required' }, cors);
         }
@@ -1984,6 +2486,9 @@ async function handleApi(req, res, pathname, cors) {
   // 9. Project Task Types Management: /api/projects/:projectId/task-types
   const taskTypeMatch = pathname.match(/^\/api\/projects\/([^\/]+)\/task-types(?:\/([^\/]+))?$/);
   if (taskTypeMatch) {
+    if (!mongoDb) {
+      return sendJson(res, 403, { ok: false, error: 'Not connected to MongoDB' }, cors);
+    }
     if (!isAdminUser(req)) {
       return sendJson(res, 403, { ok: false, error: 'Access denied. Administrative role required.' }, cors);
     }
@@ -2006,13 +2511,13 @@ async function handleApi(req, res, pathname, cors) {
     if (req.method === 'POST' && !typeId) {
       const body = await readBody(req);
       let parsed;
-      try { parsed = JSON.parse(body.toString('utf8')); } catch (e) {
+      try { parsed = JSON.parse(body.toString('utf8')) || {}; } catch (e) {
         return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + e.message }, cors);
       }
-      const id = (parsed.id || parsed.name || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
-      const name = (parsed.name || id).trim();
-      const icon = (parsed.icon || 'check square outline').trim();
-      const color = (parsed.color || 'blue').trim();
+      const id = str(parsed.id || parsed.name).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+      const name = str(parsed.name) || id;
+      const icon = str(parsed.icon) || 'check square outline';
+      const color = str(parsed.color) || 'blue';
 
       if (!id || !name) {
         return sendJson(res, 400, { ok: false, error: 'Task type ID and name are required.' }, cors);
@@ -2029,13 +2534,16 @@ async function handleApi(req, res, pathname, cors) {
     if (req.method === 'PUT' && typeId) {
       const body = await readBody(req);
       let parsed;
-      try { parsed = JSON.parse(body.toString('utf8')); } catch (e) {
+      try { parsed = JSON.parse(body.toString('utf8')) || {}; } catch (e) {
         return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + e.message }, cors);
       }
       const updateData = {};
-      if (parsed.name) updateData.name = parsed.name.trim();
-      if (parsed.icon) updateData.icon = parsed.icon.trim();
-      if (parsed.color) updateData.color = parsed.color.trim();
+      if (str(parsed.name)) updateData.name = str(parsed.name);
+      if (str(parsed.icon)) updateData.icon = str(parsed.icon);
+      if (str(parsed.color)) updateData.color = str(parsed.color);
+      if (Object.keys(updateData).length === 0) {
+        return sendJson(res, 400, { ok: false, error: 'Nothing to update: send "name", "icon" or "color".' }, cors);
+      }
 
       const result = await mongoDb.collection('task_types').updateOne(
         { _id: taskTypeDocId(projectId, typeId) },
@@ -2070,6 +2578,9 @@ async function handleApi(req, res, pathname, cors) {
   // 10. Project Tags Management: /api/projects/:projectId/tags
   const tagMatch = pathname.match(/^\/api\/projects\/([^\/]+)\/tags(?:\/([^\/]+))?$/);
   if (tagMatch) {
+    if (!mongoDb) {
+      return sendJson(res, 403, { ok: false, error: 'Not connected to MongoDB' }, cors);
+    }
     if (!isAdminUser(req)) {
       return sendJson(res, 403, { ok: false, error: 'Access denied. Administrative role required.' }, cors);
     }
@@ -2109,11 +2620,11 @@ async function handleApi(req, res, pathname, cors) {
     if (req.method === 'POST' && !tagName) {
       const body = await readBody(req);
       let parsed;
-      try { parsed = JSON.parse(body.toString('utf8')); } catch (e) {
+      try { parsed = JSON.parse(body.toString('utf8')) || {}; } catch (e) {
         return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + e.message }, cors);
       }
-      const newTagName = (parsed.tag || parsed.name || '').trim();
-      const color = (parsed.color || 'blue').trim();
+      const newTagName = str(parsed.tag || parsed.name);
+      const color = str(parsed.color) || 'blue';
       if (!newTagName) {
         return sendJson(res, 400, { ok: false, error: 'Tag name is required.' }, cors);
       }
@@ -2135,11 +2646,11 @@ async function handleApi(req, res, pathname, cors) {
     if (req.method === 'PUT' && tagName) {
       const body = await readBody(req);
       let parsed;
-      try { parsed = JSON.parse(body.toString('utf8')); } catch (e) {
+      try { parsed = JSON.parse(body.toString('utf8')) || {}; } catch (e) {
         return sendJson(res, 400, { ok: false, error: 'Invalid JSON: ' + e.message }, cors);
       }
-      const newName = (parsed.newName || parsed.name || '').trim();
-      const color = parsed.color ? parsed.color.trim() : null;
+      const newName = str(parsed.newName || parsed.name);
+      const color = str(parsed.color) || null;
       if (!newName) {
         return sendJson(res, 400, { ok: false, error: 'New tag name is required.' }, cors);
       }
@@ -2200,7 +2711,7 @@ async function handleApi(req, res, pathname, cors) {
     }
   }
 
-  return sendJson(res, 404, { error: 'Unknown API endpoint' }, cors);
+  return sendJson(res, 404, { ok: false, error: 'Unknown API endpoint' }, cors);
 }
 
 function serveStatic(req, res, pathname) {
@@ -2266,9 +2777,12 @@ function createServer() {
       }
 
       try {
+        if (!(await refreshAuthenticatedUser(req))) {
+          return sendJson(res, 401, { ok: false, error: 'User account no longer exists' }, cors);
+        }
         await handleApi(req, res, pathname, cors);
       } catch (err) {
-        if (!res.headersSent) sendJson(res, err.status || 500, { error: err.message }, cors);
+        if (!res.headersSent) sendJson(res, err.status || 500, { ok: false, error: err.message }, cors);
       }
       return;
     }
@@ -2346,6 +2860,26 @@ if (require.main === module) {
     verifyPassword,
     fileAccessAllowed,
     sanitizeNotifications,
-    parseMultipartBody
+    parseMultipartBody,
+    isValidTaskId,
+    validateTaskPayload,
+    buildTaskQuery,
+    taskMatchesSearch,
+    validateUserInput,
+    visibleUsers,
+    LoginRateLimiter,
+    normalizeComments,
+    buildCommentTree,
+    commentSubtreeIds,
+    validateCommentText,
+    extractMentions,
+    canModifyComment,
+    commentNotifications,
+    /** Test hook: use an in-memory database instead of a real MongoDB connection */
+    setDatabaseForTests(db) {
+      mongoDb = db;
+      mongoClient = db ? { close: async () => {} } : null;
+      loginLimiter.failures.clear();
+    }
   };
 }

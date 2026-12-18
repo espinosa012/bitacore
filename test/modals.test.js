@@ -172,7 +172,7 @@ function setupModalsTestEnvironment(initialTasks = []) {
   getOrCreateElement('btnCreateAndOpenPage', 'button');
 
   // Load modals.js now that dependencies and DOM elements are registered
-  loadBrowserModules(['js/modals.js'], { ...extraGlobals, window: { VG } });
+  loadBrowserModules(['js/comments.js', 'js/modals.js'], { ...extraGlobals, window: { VG } });
 
   VG.Modals.initModals();
 
@@ -325,4 +325,24 @@ test('btnCreateAndOpenPage button creates task and opens its page', async () => 
   const createdTasks = env.VG.App.getTasks();
   assert.equal(createdTasks.length, 1);
   assert.equal(createdTasks[0].name, 'Task from Button');
+});
+
+test('renderCommentList shows threads, hides deleted text and escapes authors', () => {
+  const env = setupModalsTestEnvironment([]);
+  env.VG.Markdown = { ...env.VG.Markdown, render: (t) => `<p>${t}</p>` };
+  const listEl = { innerHTML: '', addEventListener: () => {} };
+  env.VG.Modals.renderCommentList(listEl, {
+    id: 't1',
+    comments: [
+      { id: 'c1', author: 'bob', text: 'secret', deleted: true, timestamp: '2026-01-01T00:00:00.000Z' },
+      { id: 'c2', parentId: 'c1', author: 'carl', text: 'reply', timestamp: '2026-01-02T00:00:00.000Z' },
+      { id: 'c5', author: '<b>x</b>', text: 'top', timestamp: '2026-01-05T00:00:00.000Z' }
+    ]
+  });
+  const html = listEl.innerHTML;
+  assert.ok(!html.includes('secret'), 'deleted text must not be rendered');
+  assert.match(html, /This comment was deleted\./);
+  assert.ok(html.indexOf('data-comment-id="c2"') > html.indexOf('data-comment-id="c1"'));
+  assert.match(html, /<div class="comments">\s*<div class="comment comment-reply" data-comment-id="c2"/);
+  assert.ok(!html.includes('<b>x</b>'), 'authors are escaped');
 });

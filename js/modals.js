@@ -458,13 +458,14 @@
       });
     }
 
-    // Remember the last comment author
-    const authorInput = document.getElementById('newCommentAuthor');
-    if (authorInput) {
-      try {
-        const saved = localStorage.getItem(COMMENT_AUTHOR_KEY);
-        if (saved) authorInput.value = saved;
-      } catch (e) { /* ignore */ }
+    // Comments changed through the comments API (post, reply, edit, delete)
+    if (window.VG.Comments) {
+      window.VG.Comments.onChange(task => {
+        if (task.id === activeEditingTaskId) {
+          setTabLabel(document.getElementById('tabBtnComments'), `Comments (${window.VG.Comments.visibleCount(task.comments)})`);
+        }
+        if (window.VG.Board && window.VG.Board.renderBoard) window.VG.Board.renderBoard();
+      });
     }
 
     // Subtask tab and form listeners
@@ -586,7 +587,6 @@
     }
   }
 
-  const COMMENT_AUTHOR_KEY = 'vg_task_manager_comment_author';
 
   /** Updates a tab label without wiping its icon */
   function setTabLabel(tabBtn, text) {
@@ -907,6 +907,7 @@
     renderSubtasksTab(task);
     renderAttachmentsTab(task);
     renderCommentsTab(task);
+    if (window.VG.Comments) window.VG.Comments.refresh(task);
     renderHistoryTab(task);
 
     // Reset any half-filled attachment upload from a previous task
@@ -1449,88 +1450,33 @@
   function renderCommentsTab(task) {
     const listEl = document.getElementById('commentsList');
     const tabBtn = document.getElementById('tabBtnComments');
-    const count = task.comments ? task.comments.length : 0;
-
-    setTabLabel(tabBtn, `Comments (${count})`);
+    setTabLabel(tabBtn, `Comments (${window.VG.Comments.visibleCount(task.comments)})`);
     renderCommentList(listEl, task);
   }
 
+  /** Threaded comments with Reply / Edit / Delete (see js/comments.js) */
   function renderCommentList(listEl, task) {
-    if (!listEl) return;
-
-    if (!task.comments || task.comments.length === 0) {
-      listEl.innerHTML = `<div class="ui message empty-message">No comments yet. Add one below.</div>`;
-      return;
-    }
-
-    listEl.innerHTML = task.comments.map(c => `
-      <div class="comment">
-        <div class="avatar comment-avatar"><i class="big grey user circle icon"></i></div>
-        <div class="content">
-          <span class="author">${escapeHtml(c.author || 'User')}</span>
-          <div class="metadata">
-            <span class="date" title="${escapeHtml(new Date(c.timestamp).toLocaleString())}">${formatRelativeTime(c.timestamp)}</span>
-          </div>
-          <div class="text comment-text">${renderCommentText(c)}</div>
-        </div>
-      </div>
-    `).join('');
+    window.VG.Comments.render(listEl, task);
   }
 
-  /** Comment markdown as sanitized HTML with its @mentions highlighted */
-  function renderCommentText(c) {
-    const html = window.VG.Markdown ? window.VG.Markdown.render(c.text) : escapeHtml(c.text);
-    return window.VG.Mentions ? window.VG.Mentions.highlight(html, c.mentions) : html;
-  }
-
-  /** Appends a comment and remembers its author for next time */
-  function addComment(task, author, text) {
-    const currentUser = window.VG.Auth && window.VG.Auth.getCurrentUser();
-    const currentUname = (currentUser && currentUser.username) ? currentUser.username : '';
-    const authorName = currentUname || (author || '').trim() || 'User';
-    try { localStorage.setItem(COMMENT_AUTHOR_KEY, authorName); } catch (err) { /* ignore */ }
-
-    const now = new Date().toISOString();
-    task.comments = task.comments || [];
-    task.comments.push({
-      id: window.VG.Constants.generateId('comm'),
-      author: authorName,
-      text: text.trim(),
-      mentions: window.VG.Mentions ? window.VG.Mentions.extract(text) : [],
-      timestamp: now
-    });
-    task.updated_at = now;
-  }
-
-  function getSavedCommentAuthor() {
-    const currentUser = window.VG.Auth && window.VG.Auth.getCurrentUser();
-    if (currentUser && currentUser.username) return currentUser.username;
-    try { return localStorage.getItem(COMMENT_AUTHOR_KEY) || ''; } catch (e) { return ''; }
-  }
-
-  function handleAddCommentSubmit(e) {
+  async function handleAddCommentSubmit(e) {
     e.preventDefault();
     if (!activeEditingTaskId) return;
 
-    const tasks = window.VG.App.getTasks();
-    const task = tasks.find(t => t.id === activeEditingTaskId);
+    const task = window.VG.App.getTasks().find(t => t.id === activeEditingTaskId);
     if (!task) return;
 
-    const authorInput = document.getElementById('newCommentAuthor');
     const textInput = document.getElementById('newCommentText');
-
     const text = (window.VG.Markdown ? window.VG.Markdown.getValue(modalCommentEditor, textInput) : textInput.value).trim();
     if (!text) return;
 
-    addComment(task, authorInput.value, text);
+    // The server stores the comment (author, time and mentions are its own)
+    if (!(await window.VG.Comments.post(task, text))) return;
     if (window.VG.Markdown) {
       window.VG.Markdown.setValue(modalCommentEditor, textInput, '');
     } else {
       textInput.value = '';
     }
-    renderCommentsTab(task);
-    window.VG.Board.renderBoard();
-    window.VG.App.persistChanges('Comment added');
   }
 
   function renderHistoryTab(task) {
@@ -1592,8 +1538,6 @@
     confirmDeleteTask,
     editAttachmentDetails,
     confirmDeleteAttachment,
-    addComment,
-    getSavedCommentAuthor,
     renderCommentList,
     renderHistoryList,
     openCurrentEditingTaskPage,
