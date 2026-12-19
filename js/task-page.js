@@ -221,6 +221,7 @@
 
     el('pageTaskIdLabel').textContent = `#${task.id}`;
     fillFields(pendingDraft ? { ...task, ...pendingDraft } : task);
+    applyDescriptionLock(task);
     pendingDraft = null;
 
     renderParentBanner(task);
@@ -290,6 +291,7 @@
     }
 
     window.VG.App.persistChanges('Task updated successfully');
+    applyDescriptionLock(task);
     document.title = `${task.name} · ${BASE_TITLE}`;
     renderParentBanner(task);
     renderLinkedTasks(task);
@@ -302,7 +304,13 @@
     const task = getCurrentTask();
     if (!task) return;
     fillFields(task);
+    applyDescriptionLock(task);
     updateDirtyState();
+  }
+
+  /** Read-only description unless the saved status is "planned" */
+  function applyDescriptionLock(task) {
+    return window.VG.Modals.applyDescriptionLock(descEditor, 'pageTaskDesc', 'pageTaskDescLock', task);
   }
 
   async function remove() {
@@ -826,6 +834,7 @@
       descEditor.codemirror.on('change', updateDirtyState);
       // Double-click the rendered description to edit it
       descEditor.codemirror.getWrapperElement().parentNode.addEventListener('dblclick', (e) => {
+        if (Markdown.isReadOnly(descEditor)) return;
         if (e.target.closest('.editor-preview-active') && descEditor.isPreviewActive()) {
           window.EasyMDE.togglePreview(descEditor);
           descEditor.codemirror.focus();

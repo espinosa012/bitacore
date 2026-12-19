@@ -288,3 +288,16 @@
 .ui.comments .comment .comment-deleted-text {
   opacity: 0.6;
 }
+
+/* Description locked once a task leaves "planned" */
+.vg-editor-locked .editor-toolbar {
+  display: none;
+}
+.vg-editor-locked .editor-preview {
+  cursor: default;
+}
+.description-lock-note {
+  margin-top: 0.5em;
+  font-size: 0.9em;
+  opacity: 0.75;
+}

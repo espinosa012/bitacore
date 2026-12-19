@@ -3,7 +3,7 @@
  */
 (function() {
   window.VG = window.VG || {};
-  const { STATES, TASK_TYPES, canonicalState, canonicalPriority, canonicalTaskType, getAncestorIds, getDescendantIds, getSiblingIds, validateSubtaskRelationship, getEligibleSubtasks, linkTasks, unlinkTasks, formatTaskId, escapeHtml, formatRelativeTime, formatFileSize, getFileIcon } = window.VG.Constants;
+  const { STATES, TASK_TYPES, canonicalState, isDescriptionEditable, canonicalPriority, canonicalTaskType, getAncestorIds, getDescendantIds, getSiblingIds, validateSubtaskRelationship, getEligibleSubtasks, linkTasks, unlinkTasks, formatTaskId, escapeHtml, formatRelativeTime, formatFileSize, getFileIcon } = window.VG.Constants;
   const Attachments = window.VG.Attachments;
   const UI = window.VG.UI;
 
@@ -848,6 +848,7 @@
     document.getElementById('editTaskIdLabel').textContent = `#${task.id}`;
     document.getElementById('editTaskName').value = task.name || '';
     window.VG.Markdown.setValue(editDescEditor, document.getElementById('editTaskDesc'), task.description || '');
+    applyDescriptionLock(editDescEditor, 'editTaskDesc', 'editTaskDescLock', task);
     document.getElementById('editTaskOpenspecId').value = task['openspec-id'] || '';
 
     const editTypeSelect = document.getElementById('editTaskType');
@@ -980,6 +981,18 @@
     }
   }
 
+  /**
+   * Makes a description editor read-only (with a note) unless the task's saved
+   * status is "planned". Shared by the edit modal and the task page.
+   */
+  function applyDescriptionLock(editor, textareaId, noteId, task) {
+    const locked = !isDescriptionEditable(task && task.status);
+    window.VG.Markdown.setReadOnly(editor, document.getElementById(textareaId), locked);
+    const note = document.getElementById(noteId);
+    if (note) note.hidden = !locked;
+    return locked;
+  }
+
   /** Current (possibly unsaved) values of the edit modal's task fields */
   function readEditDraft() {
     const editAssigneeSelect = document.getElementById('editTaskAssignee');
@@ -1013,8 +1026,12 @@
     const currentUser = window.VG.Auth && window.VG.Auth.getCurrentUser();
     const currentUname = (currentUser && currentUser.username) ? currentUser.username : null;
 
+    // Decided by the saved status: a planned task may change its description
+    // and move on in the same edit, but not afterwards
+    const descriptionEditable = isDescriptionEditable(task.status);
+
     task.name = name;
-    task.description = (fields.description || '').trim();
+    if (descriptionEditable) task.description = (fields.description || '').trim();
     task['openspec-id'] = (fields['openspec-id'] || '').trim();
     if (fields.type !== undefined) task.type = canonicalTaskType(fields.type);
     task.priority = canonicalPriority(fields.priority);
@@ -1534,6 +1551,7 @@
     isAnyModalOpen,
     switchTab,
     applyTaskEdits,
+    applyDescriptionLock,
     deleteTask,
     confirmDeleteTask,
     editAttachmentDetails,

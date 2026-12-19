@@ -438,3 +438,91 @@ test('unknown endpoints answer with the standard error envelope', async () => {
     assert.deepEqual(res.body, { ok: false, error: 'Unknown API endpoint' });
   });
 });
+
+/* ------------------------------------------------------------------
+ * Description lock: only editable while the task is planned
+ * ------------------------------------------------------------------ */
+
+const { isDescriptionEditable, descriptionChanged } = require('../server');
+
+test('isDescriptionEditable only allows planned (and empty or unknown) statuses', () => {
+  for (const s of ['planned', 'Planned', 'todo', 'backlog', 'planificada', '', null, undefined, 'whatever']) {
+    assert.equal(isDescriptionEditable(s), true, String(s));
+  }
+  for (const s of ['in progress', 'In-Progress', 'doing', 'in review', 'review', 'done', 'hecha', 'blocked', ' bloqueada ']) {
+    assert.equal(isDescriptionEditable(s), false, s);
+  }
+});
+
+test('descriptionChanged ignores missing fields and surrounding whitespace', () => {
+  assert.equal(descriptionChanged('a', undefined), false);
+  assert.equal(descriptionChanged('a', ' a \n'), false);
+  assert.equal(descriptionChanged(undefined, ''), false);
+  assert.equal(descriptionChanged(null, null), false);
+  assert.equal(descriptionChanged('a', 'b'), true);
+  assert.equal(descriptionChanged('a', null), true);
+  assert.equal(descriptionChanged(undefined, 'new'), true);
+});
+
+async function seedLock(db) {
+  await db.collection('tasks').updateOne({ _id: 'lud-1' }, { $set: { status: 'in progress', description: 'frozen' } });
+  await db.collection('tasks').updateOne({ _id: 'lud-3' }, { $set: { status: 'planned', description: 'draft' } });
+}
+
+test('PUT /api/tasks/:id refuses description changes outside "planned"', async () => {
+  await withApi(async (call, db) => {
+    await seedLock(db);
+    const res = await call('PUT', '/api/tasks/lud-1', { body: { description: 'changed' } });
+    assert.equal(res.status, 409);
+    assert.match(res.body.error, /planned/);
+    assert.equal((await db.collection('tasks').findOne({ _id: 'lud-1' })).description, 'frozen');
+
+    // Other fields still change, with the same (or no) description
+    const ok = await call('PUT', '/api/tasks/lud-1', { body: { priority: 'high', description: ' frozen ' } });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.task.priority, 'high');
+    assert.equal((await call('PUT', '/api/tasks/lud-1', { body: { status: 'done' } })).status, 200);
+  });
+});
+
+test('a planned task can change its description and status in the same edit, then it locks', async () => {
+  await withApi(async (call, db) => {
+    await seedLock(db);
+    const res = await call('PUT', '/api/tasks/lud-3', { body: { description: 'final', status: 'in progress' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.task.description, 'final');
+    assert.equal((await call('PUT', '/api/tasks/lud-3', { body: { description: 'again' } })).status, 409);
+
+    // Moving it back to planned unlocks it
+    assert.equal((await call('PUT', '/api/tasks/lud-3', { body: { status: 'planned' } })).status, 200);
+    assert.equal((await call('PUT', '/api/tasks/lud-3', { body: { description: 'again' } })).status, 200);
+  });
+});
+
+test('POST /api/tasks with an existing locked id cannot rewrite its description', async () => {
+  await withApi(async (call, db) => {
+    await seedLock(db);
+    const res = await call('POST', '/api/tasks', { body: { id: 'lud-1', name: 'x', status: 'in progress', description: 'sneaky' } });
+    assert.equal(res.status, 409);
+    assert.equal((await db.collection('tasks').findOne({ _id: 'lud-1' })).description, 'frozen');
+  });
+});
+
+test('bulk PUT /api/tasks keeps locked descriptions and reports them without failing the save', async () => {
+  await withApi(async (call, db) => {
+    await seedLock(db);
+    const all = (await call('GET', '/api/tasks')).body.tasks;
+    const tasks = all.map(t => {
+      if (t.id === 'lud-1') return { ...t, name: 'Renamed', description: 'changed' };
+      if (t.id === 'lud-3') return { ...t, description: 'edited draft' };
+      return t;
+    });
+    const res = await call('PUT', '/api/tasks', { body: { tags: [], tasks } });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.descriptionLocked, ['lud-1']);
+    const locked = await db.collection('tasks').findOne({ _id: 'lud-1' });
+    assert.equal(locked.description, 'frozen');
+    assert.equal(locked.name, 'Renamed');
+    assert.equal((await db.collection('tasks').findOne({ _id: 'lud-3' })).description, 'edited draft');
+  });
+});

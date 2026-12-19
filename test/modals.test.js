@@ -121,6 +121,8 @@ function setupModalsTestEnvironment(initialTasks = []) {
     }),
     getValue: (ed, fallback) => (fallback ? fallback.value : ''),
     setValue: (ed, fallback, val) => { if (fallback) fallback.value = val; },
+    setReadOnly: (ed, fallback, readOnly) => { if (fallback) fallback.readOnly = Boolean(readOnly); },
+    isReadOnly: (ed, fallback) => Boolean(fallback && fallback.readOnly),
     toPlainText: (s) => s || ''
   };
 
@@ -345,4 +347,46 @@ test('renderCommentList shows threads, hides deleted text and escapes authors', 
   assert.ok(html.indexOf('data-comment-id="c2"') > html.indexOf('data-comment-id="c1"'));
   assert.match(html, /<div class="comments">\s*<div class="comment comment-reply" data-comment-id="c2"/);
   assert.ok(!html.includes('<b>x</b>'), 'authors are escaped');
+});
+
+test('isDescriptionEditable follows the canonical "planned" state', () => {
+  const env = setupModalsTestEnvironment([]);
+  const { isDescriptionEditable } = env.VG.Constants;
+  for (const s of ['planned', 'todo', 'Backlog', 'planificada', '', undefined]) assert.equal(isDescriptionEditable(s), true, String(s));
+  for (const s of ['in progress', 'in review', 'done', 'blocked', 'en progreso']) assert.equal(isDescriptionEditable(s), false, s);
+});
+
+test('applyTaskEdits keeps the description of a task that is no longer planned', () => {
+  const env = setupModalsTestEnvironment([]);
+  const task = { id: '1', name: 'T', status: 'in progress', description: 'frozen', history: [] };
+  assert.equal(env.VG.Modals.applyTaskEdits(task, { name: 'T2', status: 'done', description: 'changed' }, 'test'), null);
+  assert.equal(task.description, 'frozen');
+  assert.equal(task.name, 'T2');
+  assert.equal(task.status, 'done');
+});
+
+test('applyTaskEdits lets a planned task change its description while it moves on', () => {
+  const env = setupModalsTestEnvironment([]);
+  const task = { id: '1', name: 'T', status: 'planned', description: 'draft', history: [] };
+  env.VG.Modals.applyTaskEdits(task, { name: 'T', status: 'in progress', description: '  final  ' }, 'test');
+  assert.equal(task.description, 'final');
+  assert.equal(task.status, 'in progress');
+  env.VG.Modals.applyTaskEdits(task, { name: 'T', status: 'in progress', description: 'later' }, 'test');
+  assert.equal(task.description, 'final');
+});
+
+test('the edit modal locks the description and shows the note outside "planned"', () => {
+  const locked = { id: '1', name: 'Busy', status: 'in review', description: 'frozen' };
+  const open = { id: '2', name: 'Open', status: 'planned', description: 'draft' };
+  const env = setupModalsTestEnvironment([locked, open]);
+  const desc = env.getOrCreateElement('editTaskDesc', 'textarea');
+  const note = env.getOrCreateElement('editTaskDescLock');
+
+  env.VG.Modals.openEditModal(locked);
+  assert.equal(desc.readOnly, true);
+  assert.equal(note.hidden, false);
+
+  env.VG.Modals.openEditModal(open);
+  assert.equal(desc.readOnly, false);
+  assert.equal(note.hidden, true);
 });

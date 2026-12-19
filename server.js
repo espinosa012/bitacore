@@ -669,6 +669,30 @@ function validateTaskPayload(task, { requireId = false } = {}) {
   return null;
 }
 
+/**
+ * Status aliases of every state other than "planned" (mirrors STATE_MAPPINGS
+ * in js/constants.js, where empty or unknown statuses count as planned).
+ */
+const NON_PLANNED_STATUSES = new Set([
+  'en progreso', 'en-progreso', 'progreso', 'in progress', 'in-progress', 'doing',
+  'en revisión', 'en revision', 'revision', 'in review', 'review',
+  'hecha', 'hechas', 'completada', 'completadas', 'done', 'finished',
+  'bloqueada', 'bloqueadas', 'blocked'
+]);
+
+/** A task's description can only change while it is planned (pending to do) */
+function isDescriptionEditable(status) {
+  return !NON_PLANNED_STATUSES.has(String(status || '').trim().toLowerCase());
+}
+
+/** Whether `next` (as sent by a client) changes the stored description */
+function descriptionChanged(stored, next) {
+  if (next === undefined) return false;
+  return String(next === null ? '' : next).trim() !== String(stored === null || stored === undefined ? '' : stored).trim();
+}
+
+const DESCRIPTION_LOCKED_ERROR = 'The description can only be edited while the task is planned.';
+
 function parseNonNegativeInt(raw, fallback) {
   if (raw === null || raw === undefined || raw === '') return fallback;
   const n = Number(raw);
@@ -1667,6 +1691,10 @@ async function handleApi(req, res, pathname, cors) {
           if (clash) {
             return sendJson(res, 409, { ok: false, error: `Task id "${id}" is already used by another project.` }, cors);
           }
+          const before = await mongoDb.collection('tasks').findOne({ _id: id, project: projectId }, { projection: { status: 1, description: 1 } });
+          if (before && !isDescriptionEditable(before.status) && descriptionChanged(before.description, parsed.description)) {
+            return sendJson(res, 409, { ok: false, error: DESCRIPTION_LOCKED_ERROR }, cors);
+          }
           await mongoDb.collection('tasks').updateOne({ _id: id, project: projectId }, { $set: singleDoc }, { upsert: true });
           const normalized = { ...singleDoc };
           delete normalized._id;
@@ -1706,9 +1734,18 @@ async function handleApi(req, res, pathname, cors) {
         }
 
         const taskCol = mongoDb.collection('tasks');
+        const stored = new Map((await taskCol.find(
+          { project: projectId, _id: { $in: [...seenIds] } },
+          { projection: { status: 1, description: 1 } }
+        ).toArray()).map(d => [String(d._id), d]));
+        const descriptionLocked = [];
         if (tasksList.length > 0) {
           const ops = tasksList.map(t => {
             const id = t.id || t._id;
+            const before = stored.get(id);
+            const keepDescription = before && !isDescriptionEditable(before.status) &&
+              descriptionChanged(before.description, t.description);
+            if (keepDescription) descriptionLocked.push(id);
             const doc = {
               ...t,
               _id: id,
@@ -1718,6 +1755,8 @@ async function handleApi(req, res, pathname, cors) {
               parentId: t.parentId || null,
               linkedTaskIds: Array.isArray(t.linkedTaskIds) ? t.linkedTaskIds : []
             };
+            // The stored description stays: it is locked outside "planned"
+            if (keepDescription) delete doc.description;
             return {
               updateOne: {
                 // A task id owned by another project fails instead of being overwritten
@@ -1737,7 +1776,7 @@ async function handleApi(req, res, pathname, cors) {
           await taskCol.deleteMany({ project: projectId, _id: { $nin: currentIds } });
         }
 
-        return sendJson(res, 200, { ok: true, count: tasksList.length, projectId }, cors);
+        return sendJson(res, 200, { ok: true, count: tasksList.length, descriptionLocked, projectId }, cors);
       } catch (err) {
         return sendJson(res, 500, { ok: false, error: 'Failed to save tasks to MongoDB: ' + err.message }, cors);
       }
@@ -1807,6 +1846,10 @@ async function handleApi(req, res, pathname, cors) {
 
         // Check if status changed to record history entry
         const existing = await mongoDb.collection('tasks').findOne({ _id: taskId, project: projectId });
+
+        if (existing && !isDescriptionEditable(existing.status) && descriptionChanged(existing.description, task.description)) {
+          return sendJson(res, 409, { ok: false, error: DESCRIPTION_LOCKED_ERROR }, cors);
+        }
 
         // Hierarchy validation: cycle and sibling checks
         if (task.parentId) {
@@ -2863,6 +2906,8 @@ if (require.main === module) {
     parseMultipartBody,
     isValidTaskId,
     validateTaskPayload,
+    isDescriptionEditable,
+    descriptionChanged,
     buildTaskQuery,
     taskMatchesSearch,
     validateUserInput,
